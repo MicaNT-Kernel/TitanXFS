@@ -32,6 +32,9 @@ target_include_directories(titanxfs_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/i
 # Test Suite Executable
 add_executable(titanxfs_tests tests/test_xfs.cpp)
 target_link_libraries(titanxfs_tests PRIVATE titanxfs_core)
+if (WIN32)
+    target_link_libraries(titanxfs_tests PRIVATE advapi32)
+endif()
 
 # CLI Formatting Tool
 add_executable(titanxfs_format src/tools/titanxfs_format.cpp)

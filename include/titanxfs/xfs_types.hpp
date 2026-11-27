@@ -48,19 +48,38 @@ inline uint32_t CpuToLe32(uint32_t val) noexcept { return Le32ToCpu(val); }
 // ============================================================================
 // Core Constants and Magic Numbers
 // ============================================================================
-constexpr uint32_t XFS_SB_MAGIC       = 0x58465342U; // "XFSB"
-constexpr uint32_t XFS_AGF_MAGIC      = 0x58414746U; // "XAGF"
-constexpr uint32_t XFS_AGI_MAGIC      = 0x58414749U; // "XAGI"
-constexpr uint32_t XFS_AGFL_MAGIC     = 0x5841474CU; // "XAGL"
-constexpr uint16_t XFS_DINODE_MAGIC   = 0x494EU;     // "IN"
-constexpr uint32_t XFS_DIR2_BLOCK_MAGIC = 0x58443242U; // "XD2B"
-constexpr uint32_t XFS_DIR3_BLOCK_MAGIC = 0x58444233U; // "XDB3"
+constexpr uint32_t XFS_SB_MAGIC          = 0x58465342U; // "XFSB"
+constexpr uint32_t XFS_AGF_MAGIC         = 0x58414746U; // "XAGF"
+constexpr uint32_t XFS_AGI_MAGIC         = 0x58414749U; // "XAGI"
+constexpr uint32_t XFS_AGFL_MAGIC        = 0x5841474CU; // "XAGL"
+constexpr uint16_t XFS_DINODE_MAGIC      = 0x494EU;     // "IN"
+constexpr uint32_t XFS_DIR2_BLOCK_MAGIC  = 0x58443242U; // "XD2B"
+constexpr uint32_t XFS_DIR2_DATA_MAGIC   = 0x58443244U; // "XD2D"
+constexpr uint32_t XFS_DIR3_BLOCK_MAGIC  = 0x58444233U; // "XDB3"
+constexpr uint32_t XFS_DIR3_DATA_MAGIC   = 0x58444433U; // "XDD3"
+constexpr uint32_t XFS_BMAP_MAGIC        = 0x424D4150U; // "BMAP" (v4 B+tree block)
+constexpr uint32_t XFS_BMAP_CRC_MAGIC    = 0x424D4133U; // "BMA3" (v5 B+tree block)
+constexpr uint16_t XFS_DIR2_DATA_FREE_TAG = 0xFFFFU;
+
+// Superblock Feature Flags
+constexpr uint32_t XFS_SB_VERSION2_FTYPE      = 0x00000200U;
+constexpr uint32_t XFS_SB_FEAT_INCOMPAT_FTYPE = 0x00000001U;
+
+// Directory file types (XFS_DIR3_FT_*)
+constexpr uint8_t XFS_DIR3_FT_UNKNOWN  = 0;
+constexpr uint8_t XFS_DIR3_FT_REG_FILE = 1;
+constexpr uint8_t XFS_DIR3_FT_DIR      = 2;
+constexpr uint8_t XFS_DIR3_FT_CHRDEV   = 3;
+constexpr uint8_t XFS_DIR3_FT_BLKDEV   = 4;
+constexpr uint8_t XFS_DIR3_FT_FIFO     = 5;
+constexpr uint8_t XFS_DIR3_FT_SOCK     = 6;
+constexpr uint8_t XFS_DIR3_FT_SYMLINK  = 7;
 
 // Inode formats (di_format)
-constexpr uint8_t XFS_DINODE_FMT_DEV   = 0;
-constexpr uint8_t XFS_DINODE_FMT_LOCAL = 1; // Immediate data / Shortform dir
+constexpr uint8_t XFS_DINODE_FMT_DEV     = 0;
+constexpr uint8_t XFS_DINODE_FMT_LOCAL   = 1; // Immediate data / Shortform dir
 constexpr uint8_t XFS_DINODE_FMT_EXTENTS = 2; // Extent list
-constexpr uint8_t XFS_DINODE_FMT_BTREE = 3; // B+ tree root
+constexpr uint8_t XFS_DINODE_FMT_BTREE   = 3; // B+ tree root
 
 // Inode file modes (POSIX octal)
 constexpr uint16_t XFS_S_IFMT   = 0170000;
@@ -130,7 +149,7 @@ struct XfsSuperBlock {
     uint32_t sb_features_ro_compat; // 0xD4: Read-only compat features
     uint32_t sb_features_incompat;  // 0xD8: Read/write incompat features
     uint32_t sb_features_log_incompat;//0xDC: Log incompat features
-    uint32_t sb_crc;                // 0xE0: CRC32C checksum of superblock
+    uint32_t sb_crc;                // 0xE0: CRC32C checksum of superblock (Big-Endian)
     uint32_t sb_spino_align;        // 0xE4: Sparse inode alignment
     uint64_t sb_pquotino;           // 0xE8: Project quota inode
     uint64_t sb_lsn;                // 0xF0: Log sequence number
@@ -215,7 +234,7 @@ struct XfsDinode {
     uint32_t di_extsize;            // 0x48: Extent size
     uint32_t di_nextents;           // 0x4C: Number of data extents
     uint16_t di_anextents;          // 0x50: Number of attr extents
-    uint8_t  di_forkoff;            // 0x52: Attr fork offset
+    uint8_t  di_forkoff;            // 0x52: Attr fork offset (in 8-byte units)
     int8_t   di_aformat;            // 0x53: Attr format
     uint32_t di_dmevmask;           // 0x54: DMIG event mask
     uint16_t di_dmstate;            // 0x58: DMIG state
@@ -235,7 +254,7 @@ struct XfsDinode {
     uint64_t di_ino;                // 0x98: Inode number
     uint8_t  di_uuid[16];           // 0xA0: Filesystem UUID
     // Data fork starts at offset 0xB0 (176 bytes) for v3 dinode
-    // or offset 0x64 (100 bytes) for v2 dinode!
+    // or offset 0x64 (100 bytes) for v1/v2 dinode!
 };
 static_assert(sizeof(XfsDinode) == 0xB0, "XfsDinode v3 header size check");
 
@@ -246,26 +265,73 @@ struct XfsBmbtRec {
     uint64_t l0; // Big-endian upper 64 bits
     uint64_t l1; // Big-endian lower 64 bits
 
-    void Unpack(uint64_t& outStartoff, uint64_t& outStartblock, uint64_t& outBlockcount) const noexcept {
+    void Unpack(uint64_t& outStartoff, uint64_t& outStartblock, uint64_t& outBlockcount, bool& outUnwritten) const noexcept {
         uint64_t hi = Be64ToCpu(l0);
         uint64_t lo = Be64ToCpu(l1);
-        // Bit 127: flag (unwritten)
+        // Bit 127: flag (1 = unwritten/preallocated extent, must zero-fill)
+        outUnwritten = ((hi >> 63) & 1ULL) != 0;
         // Bits 126..73 (54 bits): startoff (logical block offset)
         outStartoff = (hi >> 9) & 0x003FFFFFFFFFFFFFULL;
-        // Bits 72..21 (52 bits): startblock (physical block)
+        // Bits 72..21 (52 bits): startblock (xfs_fsblock_t)
         outStartblock = ((hi & 0x1FFULL) << 43) | (lo >> 21);
         // Bits 20..0 (21 bits): blockcount
         outBlockcount = lo & 0x1FFFFFULL;
     }
 
-    void Pack(uint64_t startoff, uint64_t startblock, uint64_t blockcount) noexcept {
-        uint64_t hi = ((startoff & 0x003FFFFFFFFFFFFFULL) << 9) | ((startblock >> 43) & 0x1FFULL);
+    void Unpack(uint64_t& outStartoff, uint64_t& outStartblock, uint64_t& outBlockcount) const noexcept {
+        bool unwritten = false;
+        Unpack(outStartoff, outStartblock, outBlockcount, unwritten);
+    }
+
+    void Pack(uint64_t startoff, uint64_t startblock, uint64_t blockcount, bool unwritten = false) noexcept {
+        uint64_t hi = (unwritten ? (1ULL << 63) : 0ULL) |
+                      ((startoff & 0x003FFFFFFFFFFFFFULL) << 9) |
+                      ((startblock >> 43) & 0x1FFULL);
         uint64_t lo = ((startblock & 0x0007FFFFFFFFFFFFULL) << 21) | (blockcount & 0x1FFFFFULL);
         l0 = CpuToBe64(hi);
         l1 = CpuToBe64(lo);
     }
 };
 static_assert(sizeof(XfsBmbtRec) == 16, "XfsBmbtRec must be 16 bytes");
+
+// B+tree root header in inode data fork (xfs_bmdr_block_t)
+struct XfsBmdrBlock {
+    uint16_t bb_level;   // Big-Endian (> 0)
+    uint16_t bb_numrecs; // Big-Endian
+};
+static_assert(sizeof(XfsBmdrBlock) == 4, "XfsBmdrBlock must be 4 bytes");
+
+// Long-format B+tree block headers (v4 = 24 bytes, v5 = 72 bytes)
+struct XfsBtreeLblockV4 {
+    uint32_t bb_magic;    // "BMAP"
+    uint16_t bb_level;
+    uint16_t bb_numrecs;
+    uint64_t bb_leftsib;
+    uint64_t bb_rightsib;
+};
+static_assert(sizeof(XfsBtreeLblockV4) == 24, "XfsBtreeLblockV4 must be 24 bytes");
+
+struct XfsBtreeLblockV5 {
+    uint32_t bb_magic;    // "BMA3"
+    uint16_t bb_level;
+    uint16_t bb_numrecs;
+    uint64_t bb_leftsib;
+    uint64_t bb_rightsib;
+    uint64_t bb_blkno;
+    uint64_t bb_lsn;
+    uint8_t  bb_uuid[16];
+    uint64_t bb_owner;
+    uint32_t bb_crc;
+    uint32_t bb_pad;
+};
+static_assert(sizeof(XfsBtreeLblockV5) == 72, "XfsBtreeLblockV5 must be 72 bytes");
+
+// Block directory tail (xfs_dir2_block_tail_t) at end of XD2B / XDB3 block
+struct XfsDir2BlockTail {
+    uint32_t count; // Big-Endian leaf entry count
+    uint32_t stale; // Big-Endian stale count
+};
+static_assert(sizeof(XfsDir2BlockTail) == 8, "XfsDir2BlockTail must be 8 bytes");
 
 // ============================================================================
 // Shortform Directory Header (xfs_dir2_sf_hdr_t)
@@ -276,20 +342,22 @@ struct XfsDir2SfHdr {
     uint8_t parent[4];      // Parent inode number (4 bytes when i8count==0)
 };
 
-// Shortform Directory Entry (4-byte inode)
+// Shortform Directory Entry
 struct XfsDir2SfEntry {
     uint8_t namelen;
     uint8_t offset[2];      // 2-byte tag offset
     // name follows: char name[namelen]
-    // followed by: uint8_t inumber[4]
+    // optional 1-byte ftype if XFS_SB_FEAT_INCOMPAT_FTYPE / XFS_SB_VERSION2_FTYPE
+    // followed by: uint8_t inumber[4 or 8]
 };
 
 #pragma pack(pop)
 
 struct XfsExtentInfo {
     uint64_t logicalBlock{0};
-    uint64_t physicalBlock{0};
+    uint64_t physicalBlock{0}; // Decoded linear block number
     uint64_t blockCount{0};
+    bool     unwritten{false};
 };
 
 struct XfsDirEntryInfo {
