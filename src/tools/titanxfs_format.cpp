@@ -9,6 +9,7 @@ void PrintUsage() {
     std::cout << "Options:\n";
     std::cout << "  --size <MB>     Volume size in Megabytes (default: 64 MB)\n";
     std::cout << "  --label <name>  Filesystem volume label (default: XFS Volume)\n";
+    std::cout << "  --ags <count>   Allocation group count (default: 4)\n";
     std::cout << "  --help          Display this help message\n";
 }
 
@@ -25,6 +26,7 @@ int main(int argc, char* argv[]) {
     }
 
     uint64_t sizeMb = 64;
+    uint32_t agCount = 4;
     std::string label = "XFS Volume";
 
     for (int i = 2; i < argc; ++i) {
@@ -34,6 +36,9 @@ int main(int argc, char* argv[]) {
             if (sizeMb < 16) sizeMb = 16;
         } else if (arg == "--label" && i + 1 < argc) {
             label = argv[++i];
+        } else if (arg == "--ags" && i + 1 < argc) {
+            agCount = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            if (agCount == 0) agCount = 1;
         } else if (arg.rfind("--", 0) != 0) {
             // Positional fallback
             if (i == 2 && std::isdigit(static_cast<unsigned char>(arg[0]))) {
@@ -46,11 +51,11 @@ int main(int argc, char* argv[]) {
     }
 
     std::cout << "[+] Formatting target: " << target << "\n";
-    std::cout << "[+] Target size: " << sizeMb << " MB\n";
+    std::cout << "[+] Target size: " << sizeMb << " MB (" << agCount << " AGs)\n";
     std::cout << "[+] Volume label: " << label << "\n";
 
     uint64_t sizeBytes = sizeMb * 1024ULL * 1024ULL;
-    if (!titanxfs::XfsEngine::FormatVolume(target, sizeBytes, label)) {
+    if (!titanxfs::XfsEngine::FormatVolume(target, sizeBytes, label, agCount)) {
         std::cerr << "[-] Error: Failed to format XFS volume on target: " << target << "\n";
         return 1;
     }

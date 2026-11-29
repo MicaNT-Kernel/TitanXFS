@@ -1,9 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 #include <cstring>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <bit>
 
@@ -59,7 +61,16 @@ constexpr uint32_t XFS_DIR3_BLOCK_MAGIC  = 0x58444233U; // "XDB3"
 constexpr uint32_t XFS_DIR3_DATA_MAGIC   = 0x58444433U; // "XDD3"
 constexpr uint32_t XFS_BMAP_MAGIC        = 0x424D4150U; // "BMAP" (v4 B+tree block)
 constexpr uint32_t XFS_BMAP_CRC_MAGIC    = 0x424D4133U; // "BMA3" (v5 B+tree block)
+constexpr uint32_t XFS_ABTB_CRC_MAGIC    = 0x41423342U; // "AB3B" (v5 Free-Space BNO B+tree)
+constexpr uint32_t XFS_ABTC_CRC_MAGIC    = 0x41423343U; // "AB3C" (v5 Free-Space CNT B+tree)
+constexpr uint32_t XFS_IBT_CRC_MAGIC     = 0x49414233U; // "IAB3" (v5 Inode Alloc B+tree)
+constexpr uint32_t XFS_FIBT_CRC_MAGIC    = 0x46494233U; // "FIB3" (v5 Free Inode B+tree)
+constexpr uint16_t XFS_DIR3_LEAF1_MAGIC  = 0x3DF1U;     // v5 Single-leaf directory block
+constexpr uint16_t XFS_DIR3_LEAFN_MAGIC  = 0x3DF2U;     // v5 Node-leaf directory block
 constexpr uint16_t XFS_DIR2_DATA_FREE_TAG = 0xFFFFU;
+constexpr uint32_t XFS_NULLAGBLOCK       = 0xFFFFFFFFU;
+constexpr uint32_t XFS_NULLAGINO         = 0xFFFFFFFFU;
+constexpr uint64_t XFS_NULLFSBLOCK       = 0xFFFFFFFFFFFFFFFFULL;
 
 // Superblock Feature Flags
 constexpr uint32_t XFS_SB_VERSION2_FTYPE      = 0x00000200U;
@@ -183,6 +194,8 @@ struct XfsAgf {
     uint64_t agf_lsn;               // LSN (v5)
     uint32_t agf_crc;               // CRC32C (v5)
 };
+static_assert(offsetof(XfsAgf, agf_crc) == 0x68, "XfsAgf agf_crc offset check");
+static_assert(sizeof(XfsAgf) == 0x6C, "XfsAgf size check");
 
 // ============================================================================
 // Allocation Group Inode Block (xfs_agi_t) - Sector 2 of each AG
@@ -206,6 +219,21 @@ struct XfsAgi {
     uint32_t agi_free_root;         // Free inode btree root (v5)
     uint32_t agi_free_level;        // Free inode btree level (v5)
 };
+static_assert(offsetof(XfsAgi, agi_crc) == 0x138, "XfsAgi agi_crc offset check");
+static_assert(sizeof(XfsAgi) == 0x150, "XfsAgi size check");
+
+// ============================================================================
+// Allocation Group Free List Header (xfs_agfl_t) - Sector 3 of each AG (v5)
+// ============================================================================
+struct XfsAgfl {
+    uint32_t agfl_magicnum;         // 0x5841474C ("XAGL")
+    uint32_t agfl_seqno;            // AG sequence number
+    uint8_t  agfl_uuid[16];         // Filesystem UUID (v5)
+    uint64_t agfl_lsn;              // LSN (v5)
+    uint32_t agfl_crc;              // CRC32C (v5)
+};
+static_assert(offsetof(XfsAgfl, agfl_crc) == 0x20, "XfsAgfl agfl_crc offset check");
+static_assert(sizeof(XfsAgfl) == 0x24, "XfsAgfl size check");
 
 // ============================================================================
 // On-Disk Inode (xfs_dinode_t) - Stored in Big-Endian (256 or 512 bytes)
@@ -325,6 +353,101 @@ struct XfsBtreeLblockV5 {
     uint32_t bb_pad;
 };
 static_assert(sizeof(XfsBtreeLblockV5) == 72, "XfsBtreeLblockV5 must be 72 bytes");
+static_assert(offsetof(XfsBtreeLblockV5, bb_crc) == 64, "XfsBtreeLblockV5 bb_crc offset check");
+
+// Short-format AG-local B+tree block header (v5 = 56 bytes: AB3B, AB3C, IAB3, FIB3)
+struct XfsBtreeSblockV5 {
+    uint32_t bb_magic;    // 0x00: "AB3B", "AB3C", "IAB3", "FIB3"
+    uint16_t bb_level;    // 0x04: 0 = leaf, >0 = internal node
+    uint16_t bb_numrecs;  // 0x06: number of records
+    uint32_t bb_leftsib;  // 0x08: AG-relative left sibling or XFS_NULLAGBLOCK
+    uint32_t bb_rightsib; // 0x0C: AG-relative right sibling or XFS_NULLAGBLOCK
+    uint64_t bb_blkno;    // 0x10: block number in 512-byte daddr units
+    uint64_t bb_lsn;      // 0x18: LSN
+    uint8_t  bb_uuid[16]; // 0x20: filesystem UUID
+    uint32_t bb_owner;    // 0x30: owning AG number (agno)
+    uint32_t bb_crc;      // 0x34: Big-Endian CRC32C over entire block
+};
+static_assert(sizeof(XfsBtreeSblockV5) == 56, "XfsBtreeSblockV5 must be 56 bytes");
+static_assert(offsetof(XfsBtreeSblockV5, bb_crc) == 52, "XfsBtreeSblockV5 bb_crc offset check");
+
+// Free-space B+tree record (xfs_alloc_rec_t) - 8 bytes (Big-Endian)
+struct XfsAllocRec {
+    uint32_t ar_startblock; // AG-relative start block
+    uint32_t ar_blockcount; // Contiguous free block count
+};
+static_assert(sizeof(XfsAllocRec) == 8, "XfsAllocRec must be 8 bytes");
+
+// Inode allocation B+tree record (xfs_inobt_rec_t) - 16 bytes (Big-Endian)
+struct XfsInobtRec {
+    uint32_t ir_startino;   // AG-relative starting inode of 64-inode chunk
+    uint32_t ir_freecount;  // Free inodes in this chunk (0..64)
+    uint64_t ir_free;       // 64-bit free mask: bit i == 1 means inode (startino + i) is free
+};
+static_assert(sizeof(XfsInobtRec) == 16, "XfsInobtRec must be 16 bytes");
+
+// XFS v5 Directory v3 Common Block Header (48 bytes)
+struct XfsDir3BlkHdr {
+    uint32_t magic;         // 0x00: "XDB3" or "XDD3"
+    uint32_t crc;           // 0x04: Big-Endian CRC32C over entire directory block
+    uint64_t blkno;         // 0x08: disk block number in 512-byte daddr units
+    uint64_t lsn;           // 0x10: LSN
+    uint8_t  uuid[16];      // 0x18: filesystem UUID
+    uint64_t owner;         // 0x28: directory inode number
+};
+static_assert(sizeof(XfsDir3BlkHdr) == 48, "XfsDir3BlkHdr must be 48 bytes");
+static_assert(offsetof(XfsDir3BlkHdr, crc) == 4, "XfsDir3BlkHdr crc offset check");
+
+struct XfsDir2DataFree {
+    uint16_t offset;        // Big-Endian offset of free slot
+    uint16_t length;        // Big-Endian length of free slot
+};
+static_assert(sizeof(XfsDir2DataFree) == 4, "XfsDir2DataFree must be 4 bytes");
+
+// XFS v5 Directory v3 Data/Block Header (64 bytes)
+struct XfsDir3DataHdr {
+    XfsDir3BlkHdr   hdr;         // 0x00..0x2F (48 bytes)
+    XfsDir2DataFree best_free[3];// 0x30..0x3B (12 bytes)
+    uint32_t        pad;         // 0x3C..0x3F (4 bytes)
+};
+static_assert(sizeof(XfsDir3DataHdr) == 64, "XfsDir3DataHdr must be 64 bytes");
+
+// Directory Leaf Hash Entry (xfs_dir2_leaf_entry_t) - 8 bytes (Big-Endian)
+struct XfsDir2LeafEntry {
+    uint32_t hashval;       // Hash of entry name
+    uint32_t address;       // Data block byte offset / 8
+};
+static_assert(sizeof(XfsDir2LeafEntry) == 8, "XfsDir2LeafEntry must be 8 bytes");
+
+// XFS v5 DA3 Block Info Header (56 bytes) - used by XFS_DIR3_LEAF1 / LEAFN
+struct XfsDa3BlkInfo {
+    uint32_t forw;          // 0x00: forward sibling logical block
+    uint32_t back;          // 0x04: backward sibling logical block
+    uint16_t magic;         // 0x08: 0x3DF1 (LEAF1) or 0x3DF2 (LEAFN)
+    uint16_t pad;           // 0x0A
+    uint32_t crc;           // 0x0C: Big-Endian CRC32C over entire leaf block
+    uint64_t blkno;         // 0x10: disk block number in 512-byte daddr units
+    uint64_t lsn;           // 0x18: LSN
+    uint8_t  uuid[16];      // 0x20: filesystem UUID
+    uint64_t owner;         // 0x30: directory inode number
+};
+static_assert(sizeof(XfsDa3BlkInfo) == 56, "XfsDa3BlkInfo must be 56 bytes");
+static_assert(offsetof(XfsDa3BlkInfo, crc) == 12, "XfsDa3BlkInfo crc offset check");
+
+// XFS v5 Leaf Directory Header (64 bytes)
+struct XfsDir3LeafHdr {
+    XfsDa3BlkInfo info;     // 0x00..0x37 (56 bytes)
+    uint16_t      count;    // 0x38: number of leaf entries
+    uint16_t      stale;    // 0x3A: number of stale entries
+    uint32_t      pad;      // 0x3C: padding
+};
+static_assert(sizeof(XfsDir3LeafHdr) == 64, "XfsDir3LeafHdr must be 64 bytes");
+
+// Leaf directory tail (xfs_dir2_leaf_tail_t) at end of XFS_DIR3_LEAF1 block
+struct XfsDir2LeafTail {
+    uint32_t bestcount;     // Big-Endian count of data blocks in bests[]
+};
+static_assert(sizeof(XfsDir2LeafTail) == 4, "XfsDir2LeafTail must be 4 bytes");
 
 // Block directory tail (xfs_dir2_block_tail_t) at end of XD2B / XDB3 block
 struct XfsDir2BlockTail {
@@ -353,6 +476,26 @@ struct XfsDir2SfEntry {
 
 #pragma pack(pop)
 
+// Standard XFS Directory Name Hash (xfs_da_hashname clean-room implementation)
+inline uint32_t XfsDaHashName(std::string_view name) noexcept {
+    uint32_t hash = 0;
+    size_t i = 0;
+    const size_t n = name.size();
+    while (i + 4 <= n) {
+        const uint32_t w = (static_cast<uint32_t>(static_cast<uint8_t>(name[i])) << 21) ^
+                           (static_cast<uint32_t>(static_cast<uint8_t>(name[i + 1])) << 14) ^
+                           (static_cast<uint32_t>(static_cast<uint8_t>(name[i + 2])) << 7) ^
+                           static_cast<uint32_t>(static_cast<uint8_t>(name[i + 3]));
+        hash = w ^ std::rotl(hash, 7);
+        i += 4;
+    }
+    while (i < n) {
+        hash = static_cast<uint32_t>(static_cast<uint8_t>(name[i])) ^ std::rotl(hash, 7);
+        ++i;
+    }
+    return hash;
+}
+
 struct XfsExtentInfo {
     uint64_t logicalBlock{0};
     uint64_t physicalBlock{0}; // Decoded linear block number
@@ -366,6 +509,25 @@ struct XfsDirEntryInfo {
     uint8_t fileType{0};
 };
 
+struct XfsStat {
+    uint64_t inodeNumber{0};
+    uint16_t mode{0};
+    uint32_t nlink{0};
+    uint32_t uid{0};
+    uint32_t gid{0};
+    uint64_t size{0};
+    uint64_t nblocks{0};
+    uint32_t nextents{0};
+    uint8_t  format{0};
+    uint32_t atimeSec{0};
+    uint32_t mtimeSec{0};
+    uint32_t ctimeSec{0};
+    uint32_t crtimeSec{0};
+
+    [[nodiscard]] bool isDirectory() const noexcept { return (mode & XFS_S_IFMT) == XFS_S_IFDIR; }
+    [[nodiscard]] bool isRegularFile() const noexcept { return (mode & XFS_S_IFMT) == XFS_S_IFREG; }
+};
+
 struct XfsScrubReport {
     bool isClean{true};
     uint64_t totalBlocks{0};
@@ -375,7 +537,17 @@ struct XfsScrubReport {
     uint64_t scannedBlocks{0};
     uint64_t scannedInodes{0};
     uint32_t errorsDetected{0};
+    uint32_t superblockErrors{0};
+    uint32_t agfErrors{0};
+    uint32_t agiErrors{0};
+    uint32_t agflErrors{0};
+    uint32_t btreeErrors{0};
+    uint32_t inodeErrors{0};
+    uint32_t dirErrors{0};
+    uint32_t repairedCount{0};
+    bool     recoveredPrimarySuperblock{false};
     std::string volumeLabel;
+    std::vector<std::string> messages;
 };
 
 } // namespace titanxfs
