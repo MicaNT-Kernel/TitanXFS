@@ -67,14 +67,25 @@ constexpr uint32_t XFS_IBT_CRC_MAGIC     = 0x49414233U; // "IAB3" (v5 Inode Allo
 constexpr uint32_t XFS_FIBT_CRC_MAGIC    = 0x46494233U; // "FIB3" (v5 Free Inode B+tree)
 constexpr uint16_t XFS_DIR3_LEAF1_MAGIC  = 0x3DF1U;     // v5 Single-leaf directory block
 constexpr uint16_t XFS_DIR3_LEAFN_MAGIC  = 0x3DF2U;     // v5 Node-leaf directory block
+constexpr uint16_t XFS_DA3_NODE_MAGIC    = 0x3EBEU;     // v5 Directory/Attr interior hash node
+constexpr uint32_t XFS_DIR3_FREE_MAGIC   = 0x58444633U; // "XDF3" (v5 Node-dir freeindex block)
 constexpr uint16_t XFS_DIR2_DATA_FREE_TAG = 0xFFFFU;
 constexpr uint32_t XFS_NULLAGBLOCK       = 0xFFFFFFFFU;
 constexpr uint32_t XFS_NULLAGINO         = 0xFFFFFFFFU;
 constexpr uint64_t XFS_NULLFSBLOCK       = 0xFFFFFFFFFFFFFFFFULL;
 
 // Superblock Feature Flags
-constexpr uint32_t XFS_SB_VERSION2_FTYPE      = 0x00000200U;
-constexpr uint32_t XFS_SB_FEAT_INCOMPAT_FTYPE = 0x00000001U;
+constexpr uint32_t XFS_SB_VERSION2_FTYPE        = 0x00000200U;
+constexpr uint32_t XFS_SB_FEAT_INCOMPAT_FTYPE   = 0x00000001U;
+constexpr uint32_t XFS_SB_FEAT_INCOMPAT_SPINODES= 0x00000002U;
+constexpr uint32_t XFS_SB_FEAT_INCOMPAT_META_UUID = 0x00000004U;
+constexpr uint32_t XFS_SB_FEAT_INCOMPAT_BIGTIME = 0x00000008U;
+constexpr uint32_t XFS_SB_FEAT_INCOMPAT_NEEDSREPAIR = 0x00000010U;
+constexpr uint32_t XFS_SB_FEAT_INCOMPAT_NREXT64 = 0x00000020U;
+
+// Inode di_flags2 bits (v3 dinode)
+constexpr uint64_t XFS_DIFLAG2_BIGTIME = (1ULL << 3);
+constexpr uint64_t XFS_DIFLAG2_NREXT64 = (1ULL << 4);
 
 // Directory file types (XFS_DIR3_FT_*)
 constexpr uint8_t XFS_DIR3_FT_UNKNOWN  = 0;
@@ -160,7 +171,7 @@ struct XfsSuperBlock {
     uint32_t sb_features_ro_compat; // 0xD4: Read-only compat features
     uint32_t sb_features_incompat;  // 0xD8: Read/write incompat features
     uint32_t sb_features_log_incompat;//0xDC: Log incompat features
-    uint32_t sb_crc;                // 0xE0: CRC32C checksum of superblock (Big-Endian)
+    uint32_t sb_crc;                // 0xE0: CRC32C checksum of superblock (Little-Endian __le32)
     uint32_t sb_spino_align;        // 0xE4: Sparse inode alignment
     uint64_t sb_pquotino;           // 0xE8: Project quota inode
     uint64_t sb_lsn;                // 0xF0: Log sequence number
@@ -172,30 +183,30 @@ static_assert(sizeof(XfsSuperBlock) == 0x108, "XfsSuperBlock core header size ch
 // Allocation Group Free Space Block (xfs_agf_t) - Sector 1 of each AG
 // ============================================================================
 struct XfsAgf {
-    uint32_t agf_magicnum;          // 0x58414746 ("XAGF")
-    uint32_t agf_versionnum;        // Version number (1)
-    uint32_t agf_seqno;             // AG sequence number
-    uint32_t agf_length;            // AG size in blocks
-    uint32_t agf_roots[2];          // Btree roots: [0] bno, [1] cnt
-    uint32_t agf_spare0;            // Spare
-    uint32_t agf_levels[2];         // Btree levels: [0] bno, [1] cnt
-    uint32_t agf_spare1;            // Spare
-    uint32_t agf_flfirst;           // First free list block
-    uint32_t agf_fllast;            // Last free list block
-    uint32_t agf_flcount;           // Free list count
-    uint32_t agf_freeblks;          // Free data blocks in AG
-    uint32_t agf_longest;           // Longest free extent
-    uint32_t agf_btreeblks;         // Blocks used by free space btrees
-    uint8_t  agf_uuid[16];          // Filesystem UUID (v5)
-    uint32_t agf_rmap_root;         // RMAP root (v5)
-    uint32_t agf_refcnt_root;       // Refcount root (v5)
-    uint32_t agf_rmap_level;        // RMAP level (v5)
-    uint32_t agf_refcnt_level;      // Refcount level (v5)
-    uint64_t agf_lsn;               // LSN (v5)
-    uint32_t agf_crc;               // CRC32C (v5)
+    uint32_t agf_magicnum;          // 0x00: 0x58414746 ("XAGF")
+    uint32_t agf_versionnum;        // 0x04: Version number (1)
+    uint32_t agf_seqno;             // 0x08: AG sequence number
+    uint32_t agf_length;            // 0x0C: AG size in blocks
+    uint32_t agf_roots[3];          // 0x10: Btree roots: [0] bno, [1] cnt, [2] rmap
+    uint32_t agf_levels[3];         // 0x1C: Btree levels: [0] bno, [1] cnt, [2] rmap
+    uint32_t agf_flfirst;           // 0x28: First free list block
+    uint32_t agf_fllast;            // 0x2C: Last free list block
+    uint32_t agf_flcount;           // 0x30: Free list count
+    uint32_t agf_freeblks;          // 0x34: Free data blocks in AG
+    uint32_t agf_longest;           // 0x38: Longest free extent
+    uint32_t agf_btreeblks;         // 0x3C: Non-root blocks used by free space btrees
+    uint8_t  agf_uuid[16];          // 0x40: Filesystem UUID (v5)
+    uint32_t agf_rmap_blocks;       // 0x50: RMAP btree block count (v5)
+    uint32_t agf_refcount_root;     // 0x54: Refcount btree root (v5)
+    uint32_t agf_refcount_level;    // 0x58: Refcount btree level (v5)
+    uint32_t agf_refcount_blocks;   // 0x5C: Refcount btree block count (v5)
+    uint64_t agf_spare64[14];       // 0x60..0xCF: Reserved spare (112 bytes)
+    uint64_t agf_lsn;               // 0xD0: LSN (v5)
+    uint32_t agf_crc;               // 0xD8: Little-Endian CRC32C (v5)
+    uint32_t agf_spare2;            // 0xDC: Padding
 };
-static_assert(offsetof(XfsAgf, agf_crc) == 0x68, "XfsAgf agf_crc offset check");
-static_assert(sizeof(XfsAgf) == 0x6C, "XfsAgf size check");
+static_assert(offsetof(XfsAgf, agf_crc) == 0xD8, "XfsAgf agf_crc offset check");
+static_assert(sizeof(XfsAgf) == 0xE0, "XfsAgf size check");
 
 // ============================================================================
 // Allocation Group Inode Block (xfs_agi_t) - Sector 2 of each AG
@@ -475,6 +486,42 @@ struct XfsDir2SfEntry {
 };
 
 #pragma pack(pop)
+
+// Helpers for v3 NREXT64 extent counts and BIGTIME timestamps
+inline uint64_t GetDinodeNextents(const XfsDinode& di) noexcept {
+    if (di.di_version >= 3 && (Be64ToCpu(di.di_flags2) & XFS_DIFLAG2_NREXT64) != 0) {
+        uint8_t buf[8]{};
+        std::memcpy(buf, di.di_pad, 6);
+        std::memcpy(buf + 6, &di.di_flushiter, 2);
+        uint64_t bigNextents = 0;
+        std::memcpy(&bigNextents, buf, 8);
+        return Be64ToCpu(bigNextents);
+    }
+    return Be32ToCpu(di.di_nextents);
+}
+
+inline void SetDinodeNextents(XfsDinode& di, uint64_t count) noexcept {
+    if (di.di_version >= 3 && (Be64ToCpu(di.di_flags2) & XFS_DIFLAG2_NREXT64) != 0) {
+        const uint64_t bigBe = CpuToBe64(count);
+        uint8_t buf[8]{};
+        std::memcpy(buf, &bigBe, 8);
+        std::memcpy(di.di_pad, buf, 6);
+        std::memcpy(&di.di_flushiter, buf + 6, 2);
+        di.di_nextents = 0;
+    } else {
+        di.di_nextents = CpuToBe32(static_cast<uint32_t>(count));
+    }
+}
+
+inline uint32_t DecodeDinodeTimestampSec(uint32_t secBe, uint32_t nsecBe, bool bigtime) noexcept {
+    if (!bigtime) return Be32ToCpu(secBe);
+    const uint64_t rawNs = (static_cast<uint64_t>(Be32ToCpu(secBe)) << 32) |
+                           static_cast<uint64_t>(Be32ToCpu(nsecBe));
+    const uint64_t bigtimeSec = rawNs / 1000000000ULL;
+    constexpr uint64_t BIGTIME_EPOCH_OFFSET = 2147483648ULL;
+    if (bigtimeSec <= BIGTIME_EPOCH_OFFSET) return 0U;
+    return static_cast<uint32_t>(bigtimeSec - BIGTIME_EPOCH_OFFSET);
+}
 
 // Standard XFS Directory Name Hash (xfs_da_hashname clean-room implementation)
 inline uint32_t XfsDaHashName(std::string_view name) noexcept {

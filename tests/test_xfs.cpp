@@ -49,10 +49,10 @@ void TestCrc32c() {
     TEST_ASSERT(emptyCrc == 0x00000000U, "CRC32C empty vector");
 
     std::vector<uint8_t> blk(64, 0xAB);
-    titanxfs::Crc32c::StampBigEndian(blk, 12);
-    TEST_ASSERT(titanxfs::Crc32c::VerifyBigEndian(blk, 12), "StampBigEndian/VerifyBigEndian roundtrip");
+    titanxfs::Crc32c::StampLittleEndian(blk, 12);
+    TEST_ASSERT(titanxfs::Crc32c::VerifyLittleEndian(blk, 12), "StampLittleEndian/VerifyLittleEndian roundtrip");
     blk[33] ^= 0x01;
-    TEST_ASSERT(!titanxfs::Crc32c::VerifyBigEndian(blk, 12), "VerifyBigEndian detects 1-bit flip");
+    TEST_ASSERT(!titanxfs::Crc32c::VerifyLittleEndian(blk, 12), "VerifyLittleEndian detects 1-bit flip");
 }
 
 void TestCompressionAndBounds() {
@@ -145,7 +145,7 @@ void TestXfsFormatAndMount() {
     TEST_ASSERT(fmtOk, "FormatVolume succeeded");
     TEST_ASSERT(fs::exists(imgPath), "Image file created on disk");
 
-    // Verify sb_crc is stored BIG-ENDIAN on disk!
+    // Verify sb_crc is stored LITTLE-ENDIAN (__le32) on disk per XFS v5 specification!
     {
         std::ifstream f(imgPath, std::ios::binary);
         std::vector<uint8_t> sec(512, 0);
@@ -154,7 +154,7 @@ void TestXfsFormatAndMount() {
         std::memcpy(&onDiskCrc, sec.data() + 0xE0, 4);
         std::memset(sec.data() + 0xE0, 0, 4);
         uint32_t calc = titanxfs::Crc32c::Calculate(sec);
-        TEST_ASSERT(onDiskCrc == titanxfs::CpuToBe32(calc), "sb_crc stored in canonical big-endian order");
+        TEST_ASSERT(onDiskCrc == titanxfs::CpuToLe32(calc), "sb_crc stored in canonical XFS v5 little-endian order");
     }
 
     titanxfs::XfsEngine engine;
@@ -233,7 +233,7 @@ void TestMultiAgFtypeBlockDirAndBtreeExtents() {
         if (!fork.empty()) {
             std::memcpy(img.data() + off + sizeof(di), fork.data(), fork.size());
         }
-        titanxfs::Crc32c::StampBigEndian(std::span<uint8_t>(img.data() + off, INO_SZ), offsetof(titanxfs::XfsDinode, di_crc));
+        titanxfs::Crc32c::StampLittleEndian(std::span<uint8_t>(img.data() + off, INO_SZ), offsetof(titanxfs::XfsDinode, di_crc));
     };
 
     const uint64_t rootIno = (16ULL << INOPBLOG); // AG 0, agbno 16, slot 0 = 128
@@ -263,7 +263,7 @@ void TestMultiAgFtypeBlockDirAndBtreeExtents() {
     sb.sb_agblklog = AGBLKLOG;
     sb.sb_features_incompat = titanxfs::CpuToBe32(titanxfs::XFS_SB_FEAT_INCOMPAT_FTYPE);
     std::memcpy(img.data(), &sb, sizeof(sb));
-    titanxfs::Crc32c::StampBigEndian(std::span<uint8_t>(img.data(), SECT), offsetof(titanxfs::XfsSuperBlock, sb_crc));
+    titanxfs::Crc32c::StampLittleEndian(std::span<uint8_t>(img.data(), SECT), offsetof(titanxfs::XfsSuperBlock, sb_crc));
 
     // AGF (sector 1 = byte 4096) and AGI (sector 2 = byte 8192) for BOTH AG 0 and AG 1 (CRC32C-sealed!)
     for (uint32_t ag = 0; ag < AG_COUNT; ++ag) {
@@ -277,7 +277,7 @@ void TestMultiAgFtypeBlockDirAndBtreeExtents() {
         agf.agf_length = titanxfs::CpuToBe32(AG_BLOCKS);
         std::memcpy(agf.agf_uuid, uuid, 16);
         std::memcpy(img.data() + agBase + SECT, &agf, sizeof(agf));
-        titanxfs::Crc32c::StampBigEndian(std::span<uint8_t>(img.data() + agBase + SECT, SECT), offsetof(titanxfs::XfsAgf, agf_crc));
+        titanxfs::Crc32c::StampLittleEndian(std::span<uint8_t>(img.data() + agBase + SECT, SECT), offsetof(titanxfs::XfsAgf, agf_crc));
 
         titanxfs::XfsAgi agi{};
         agi.agi_magicnum = titanxfs::CpuToBe32(titanxfs::XFS_AGI_MAGIC);
@@ -286,7 +286,7 @@ void TestMultiAgFtypeBlockDirAndBtreeExtents() {
         agi.agi_length = titanxfs::CpuToBe32(AG_BLOCKS);
         std::memcpy(agi.agi_uuid, uuid, 16);
         std::memcpy(img.data() + agBase + 2ULL * SECT, &agi, sizeof(agi));
-        titanxfs::Crc32c::StampBigEndian(std::span<uint8_t>(img.data() + agBase + 2ULL * SECT, SECT), offsetof(titanxfs::XfsAgi, agi_crc));
+        titanxfs::Crc32c::StampLittleEndian(std::span<uint8_t>(img.data() + agBase + 2ULL * SECT, SECT), offsetof(titanxfs::XfsAgi, agi_crc));
     }
 
     // 1. Root Inode (v5 shortform dir with FTYPE=1)
@@ -382,7 +382,7 @@ void TestMultiAgFtypeBlockDirAndBtreeExtents() {
         tail.count = titanxfs::CpuToBe32(leafCount);
         tail.stale = 0;
         std::memcpy(blk + BLK - sizeof(tail), &tail, sizeof(tail));
-        titanxfs::Crc32c::StampBigEndian(std::span<uint8_t>(blk, BLK), offsetof(titanxfs::XfsDir3BlkHdr, crc));
+        titanxfs::Crc32c::StampLittleEndian(std::span<uint8_t>(blk, BLK), offsetof(titanxfs::XfsDir3BlkHdr, crc));
     }
 
     // 3. B+tree File Inode in AG 1 (XFS_DINODE_FMT_BTREE -> BMA3 leaf at AG 1 agbno 30, CRC32C-sealed!)
@@ -430,7 +430,7 @@ void TestMultiAgFtypeBlockDirAndBtreeExtents() {
         rec1.Pack(1, data1Fsbno, 1, true); // Unwritten!
         std::memcpy(leafBlk + sizeof(lhdr), &rec0, sizeof(rec0));
         std::memcpy(leafBlk + sizeof(lhdr) + sizeof(rec0), &rec1, sizeof(rec1));
-        titanxfs::Crc32c::StampBigEndian(std::span<uint8_t>(leafBlk, BLK), offsetof(titanxfs::XfsBtreeLblockV5, bb_crc));
+        titanxfs::Crc32c::StampLittleEndian(std::span<uint8_t>(leafBlk, BLK), offsetof(titanxfs::XfsBtreeLblockV5, bb_crc));
 
         std::memset(img.data() + (1ULL * AG_BLOCKS + 40ULL) * BLK, 0x5A, BLK);
         std::memset(img.data() + (1ULL * AG_BLOCKS + 41ULL) * BLK, 0xEE, BLK);

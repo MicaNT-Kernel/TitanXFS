@@ -96,3 +96,112 @@ jobs:
           ./build/titanxfs_tests
           ./build/titanxfs_format test_vol.img --size 64
           ./build/titanxfs_check test_vol.img
+
+  asan-ubsan-and-mkfs-interop:
+    name: ASan + UBSan & Real mkfs.xfs Interop (Ubuntu)
+    runs-on: ubuntu-latest
+    needs: clean-room-audit
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Toolchain & xfsprogs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-13 xfsprogs
+
+      - name: Configure & Build (ASan + UBSan)
+        run: |
+          cmake -B build-san \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-san -j"$(nproc)"
+
+      - name: Run Unit Test Battery under ASan + UBSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          ctest --test-dir build-san --output-on-failure
+          ./build-san/titanxfs_tests
+
+      - name: Real Linux mkfs.xfs v5 Golden-Image Interop Verification
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          set -euo pipefail
+          export PATH="/usr/sbin:/sbin:$PATH"
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+
+          mkdir -p "$WORK/staging/docs/nested" "$WORK/staging/bin"
+          printf 'Hello from real Linux mkfs.xfs v5 golden image!\n' > "$WORK/staging/docs/hello.txt"
+          printf 'Deeply nested XFS v5 byte-for-byte verification payload.\n' > "$WORK/staging/docs/nested/deep.txt"
+          : > "$WORK/staging/docs/empty.dat"
+          dd if=/dev/urandom of="$WORK/staging/bin/random_72k.bin" bs=1024 count=72 status=none
+
+          # 1. Real Linux mkfs.xfs v5 (crc=1, sparse inodes, bigtime, nrext64) populated via protofile
+          cat > "$WORK/xfs.proto" <<PROTO
+          /
+          0 0
+          d--755 0 0
+           docs d--755 0 0
+            hello.txt ---644 0 0 $WORK/staging/docs/hello.txt
+            empty.dat ---644 0 0 $WORK/staging/docs/empty.dat
+            nested d--755 0 0
+             deep.txt ---644 0 0 $WORK/staging/docs/nested/deep.txt
+            $
+           $
+           bin d--755 0 0
+            random_72k.bin ---644 0 0 $WORK/staging/bin/random_72k.bin
+           $
+          $
+          PROTO
+
+          mkfs.xfs -f -b size=4096 -m crc=1 -L "GoldenXFS" -p "$WORK/xfs.proto" \
+            -d file,name="$WORK/golden_xfs.img",size=320m
+          ./build-san/titanxfs_check "$WORK/golden_xfs.img" --tree --verify-dir "$WORK/staging"
+
+          # Verify SHA-256 byte-for-byte via --cat
+          SHA_HOST="$(sha256sum "$WORK/staging/bin/random_72k.bin" | awk '{print $1}')"
+          SHA_IMG="$(./build-san/titanxfs_check "$WORK/golden_xfs.img" --cat /bin/random_72k.bin | sha256sum | awk '{print $1}')"
+          echo "SHA256 /bin/random_72k.bin host=$SHA_HOST img=$SHA_IMG"
+          test "$SHA_HOST" = "$SHA_IMG"
+
+          SHA_DEEP_HOST="$(sha256sum "$WORK/staging/docs/nested/deep.txt" | awk '{print $1}')"
+          SHA_DEEP_IMG="$(./build-san/titanxfs_check "$WORK/golden_xfs.img" --cat /docs/nested/deep.txt | sha256sum | awk '{print $1}')"
+          test "$SHA_DEEP_HOST" = "$SHA_DEEP_IMG"
+
+          # 2. Multi-format XFS v5 directory image (XDB3 block dir + XDD3/LEAF1 leaf dir)
+          mkdir -p "$WORK/staging_dirs/bdir" "$WORK/staging_dirs/ldir"
+          for i in $(seq -w 1 30); do
+            printf 'xfs-block-dir-%s\n' "$i" > "$WORK/staging_dirs/bdir/file_${i}.txt"
+          done
+          for i in $(seq -w 1 85); do
+            printf 'xfs-leaf-dir-%s-payload\n' "$i" > "$WORK/staging_dirs/ldir/long_xfs_leaf_entry_name_${i}_abcdef0123456789.txt"
+          done
+          {
+            echo "/"
+            echo "0 0"
+            echo "d--755 0 0"
+            echo " bdir d--755 0 0"
+            for i in $(seq -w 1 30); do
+              echo "  file_${i}.txt ---644 0 0 $WORK/staging_dirs/bdir/file_${i}.txt"
+            done
+            echo " $"
+            echo " ldir d--755 0 0"
+            for i in $(seq -w 1 85); do
+              echo "  long_xfs_leaf_entry_name_${i}_abcdef0123456789.txt ---644 0 0 $WORK/staging_dirs/ldir/long_xfs_leaf_entry_name_${i}_abcdef0123456789.txt"
+            done
+            echo " $"
+            echo "$"
+          } > "$WORK/xfs_dirs.proto"
+
+          mkfs.xfs -f -b size=4096 -m crc=1 -L "GoldXfsDir" -p "$WORK/xfs_dirs.proto" \
+            -d file,name="$WORK/golden_xfs_dirs.img",size=320m
+          ./build-san/titanxfs_check "$WORK/golden_xfs_dirs.img" --verify-dir "$WORK/staging_dirs"

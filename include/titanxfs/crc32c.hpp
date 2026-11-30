@@ -46,7 +46,25 @@ public:
         return crc ^ 0xFFFFFFFFU;
     }
 
-    // Stamp authentic XFS v5 Big-Endian CRC32C at crcOffset over the full span.
+    // Stamp authentic XFS v5 Little-Endian (__le32) CRC32C at crcOffset over the full span.
+    static void StampLittleEndian(std::span<uint8_t> data, size_t crcOffset) noexcept {
+        if (crcOffset + 4 > data.size()) return;
+        uint32_t calc = CalculateZeroed(data, crcOffset);
+        uint32_t leCrc = (std::endian::native == std::endian::big) ? std::byteswap(calc) : calc;
+        std::memcpy(data.data() + crcOffset, &leCrc, 4);
+    }
+
+    // Verify authentic XFS v5 Little-Endian (__le32) CRC32C stored at crcOffset over the full span.
+    static bool VerifyLittleEndian(std::span<const uint8_t> data, size_t crcOffset) noexcept {
+        if (crcOffset + 4 > data.size()) return false;
+        uint32_t storedLe = 0;
+        std::memcpy(&storedLe, data.data() + crcOffset, 4);
+        uint32_t calc = CalculateZeroed(data, crcOffset);
+        uint32_t expectedLe = (std::endian::native == std::endian::big) ? std::byteswap(calc) : calc;
+        return storedLe == expectedLe;
+    }
+
+    // Stamp Big-Endian CRC32C at crcOffset over the full span (utility helper).
     static void StampBigEndian(std::span<uint8_t> data, size_t crcOffset) noexcept {
         if (crcOffset + 4 > data.size()) return;
         uint32_t calc = CalculateZeroed(data, crcOffset);
@@ -54,7 +72,7 @@ public:
         std::memcpy(data.data() + crcOffset, &beCrc, 4);
     }
 
-    // Verify authentic XFS v5 Big-Endian CRC32C stored at crcOffset over the full span.
+    // Verify Big-Endian CRC32C stored at crcOffset over the full span (utility helper).
     static bool VerifyBigEndian(std::span<const uint8_t> data, size_t crcOffset) noexcept {
         if (crcOffset + 4 > data.size()) return false;
         uint32_t storedBe = 0;
