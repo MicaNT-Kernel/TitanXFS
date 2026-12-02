@@ -116,3 +116,5 @@ add_test(NAME TitanXfs_ColdRemount_MemoryBlockDevice          COMMAND titanxfs_t
 add_test(NAME TitanXfs_ColdRemount_FileBlockDevice            COMMAND titanxfs_tests --test ColdRemount_FileBlockDevice)
 add_test(NAME TitanXfs_MultiSession_3x_ColdRemount_FileDevice COMMAND titanxfs_tests --test MultiSession_3x_ColdRemount_FileDevice)
 add_test(NAME TitanXfs_RawBitRot_Scrub_And_PrimarySB_Recovery COMMAND titanxfs_tests --test RawBitRot_Scrub_And_PrimarySB_Recovery)
+add_test(NAME TitanXfs_Wave10_MultiAG_DirPromotion_BMA3_Stress COMMAND titanxfs_tests --test Wave10_MultiAG_DirPromotion_BMA3_Stress)
+add_test(NAME TitanXfs_Wave10_Crc32c_Fuzz_And_BackupSB_Recovery COMMAND titanxfs_tests --test Wave10_Crc32c_Fuzz_And_BackupSB_Recovery)

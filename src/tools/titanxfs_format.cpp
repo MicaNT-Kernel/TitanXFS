@@ -2,6 +2,7 @@
 #include <iostream>
 #include <string>
 #include <cstdlib>
+#include <cctype>
 
 void PrintUsage() {
     std::cout << "TitanXFS Format Utility v1.0.0 (Clean-Room SGI XFS Engine for Windows NT)\n";

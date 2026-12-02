@@ -618,6 +618,7 @@ private:
     static constexpr uint32_t MAX_AG_COUNT         = 1048576U;
     static constexpr uint32_t MAX_SCRUB_AGS        = 65536U;
     static constexpr uint16_t MAX_BTREE_LEVEL      = 8U;
+    static constexpr size_t   MAX_BTREE_BLOCKS     = 65536U;
     static constexpr size_t   MAX_EXTENTS_COUNT    = 1048576U;
     static constexpr uint64_t MAX_DIR_READ_SIZE    = 16ULL * 1024 * 1024;
     static constexpr uint64_t MAX_SINGLE_READ_SIZE = 256ULL * 1024 * 1024;
@@ -712,10 +713,15 @@ private:
         const uint32_t agBlks = Be32ToCpu(sb.sb_agblocks);
         const uint32_t agCnt = Be32ToCpu(sb.sb_agcount);
         if (dblocks == 0 || agBlks == 0 || agCnt == 0 || agCnt > MAX_AG_COUNT) return false;
+        if (dblocks > (std::numeric_limits<uint64_t>::max)() / blkSz) return false;
+        if (static_cast<uint64_t>(agBlks) * blkSz < 4ULL * secSz) return false;
+        const uint64_t minBlocksForAgs = static_cast<uint64_t>(agCnt - 1U) * static_cast<uint64_t>(agBlks);
+        const uint64_t maxBlocksForAgs = static_cast<uint64_t>(agCnt) * static_cast<uint64_t>(agBlks);
+        if (dblocks <= minBlocksForAgs || dblocks > maxBlocksForAgs) return false;
         if (sb.sb_agblklog == 0 || sb.sb_agblklog >= 32 || (1ULL << sb.sb_agblklog) < agBlks) return false;
         if (sb.sb_inopblog >= 16 || (sb.sb_agblklog + sb.sb_inopblog) >= 64) return false;
         if ((1U << sb.sb_inopblog) != (blkSz / inoSz)) return false;
-        if (sb.sb_dirblklog > 4) return false;
+        if (sb.sb_dirblklog > 4 || (static_cast<uint64_t>(blkSz) << sb.sb_dirblklog) > 65536ULL) return false;
         if (Be64ToCpu(sb.sb_rootino) == 0) return false;
 
         return true;
@@ -775,7 +781,8 @@ private:
             }
         }
 
-        // 2. Probe common (blockSize, agCount) geometries (recovers even if AG 0 was wiped/corrupted in magic or agblocks)
+        // 2. Probe common (blockSize, agCount) geometries across AG 1..agCnt-1
+        //    (recovers even if AG 0 and AG 1..k were wiped/corrupted)
         constexpr uint32_t candBlkSizes[] = {4096U, 512U, 1024U, 2048U, 8192U, 16384U};
         constexpr uint32_t candAgCounts[] = {4U, 2U, 3U, 8U, 16U, 32U};
         for (uint32_t blkSz : candBlkSizes) {
@@ -788,14 +795,17 @@ private:
                 };
                 for (uint64_t candAgBlks : agBlksList) {
                     if (candAgBlks < 32) continue;
-                    const uint64_t off = candAgBlks * blkSz;
-                    if (off == 0 || off + 512 > devBytes) continue;
-                    if (readAndVerifySuperblockAtLocked(off, outSb, outSector)) {
-                        const uint64_t expectedOff = static_cast<uint64_t>(Be32ToCpu(outSb.sb_agblocks)) *
-                                                     Be32ToCpu(outSb.sb_blocksize);
-                        if (expectedOff == off && Be32ToCpu(outSb.sb_agcount) > 1) {
-                            outAgIndex = 1;
-                            return true;
+                    const uint64_t agBytes = candAgBlks * blkSz;
+                    for (uint32_t ag = 1; ag < agCnt; ++ag) {
+                        const uint64_t off = static_cast<uint64_t>(ag) * agBytes;
+                        if (off == 0 || off + 512 > devBytes) break;
+                        if (readAndVerifySuperblockAtLocked(off, outSb, outSector)) {
+                            const uint64_t expectedAgBytes = static_cast<uint64_t>(Be32ToCpu(outSb.sb_agblocks)) *
+                                                             Be32ToCpu(outSb.sb_blocksize);
+                            if (expectedAgBytes == agBytes && ag < Be32ToCpu(outSb.sb_agcount)) {
+                                outAgIndex = ag;
+                                return true;
+                            }
                         }
                     }
                 }
@@ -883,6 +893,9 @@ private:
         totalBytes_ = device_->getTotalBytes();
         if (totalBytes_ == 0) {
             totalBytes_ = totalBlocks_ * static_cast<uint64_t>(blockSize_);
+        } else if (totalBlocks_ > totalBytes_ / blockSize_) {
+            unmountLocked();
+            return false;
         }
 
         char labelBuf[13]{0};
@@ -913,10 +926,14 @@ private:
                                   std::vector<FreeExtent>* outFreeExtents,
                                   std::vector<InoChunk>* outInoChunks,
                                   std::vector<uint32_t>* outChildBlocks,
-                                  bool isRoot) const {
+                                  bool isRoot,
+                                  std::unordered_set<uint64_t>& visitedBlocks) const {
         if (ag >= agCount_ || agbno >= agBlocks_ || expectedLevel > MAX_BTREE_LEVEL) return false;
         const uint64_t linearBlk = static_cast<uint64_t>(ag) * agBlocks_ + agbno;
         if (linearBlk >= totalBlocks_) return false;
+        if (visitedBlocks.size() >= MAX_BTREE_BLOCKS || !visitedBlocks.insert(linearBlk).second) {
+            return false;
+        }
 
         std::vector<uint8_t> blk(blockSize_, 0);
         if (!device_->readBytes(linearBlk * blockSize_, blockSize_, blk.data())) return false;
@@ -961,11 +978,14 @@ private:
                 if (numrecs > maxRecs) return false;
                 if (outInoChunks) {
                     const bool spinodes = hasSpinodes();
+                    const uint32_t inopblock = blockSize_ / inodeSize_;
                     for (uint16_t i = 0; i < numrecs; ++i) {
                         XfsInobtRec rec{};
                         std::memcpy(&rec, blk.data() + sizeof(hdr) + static_cast<size_t>(i) * sizeof(rec), sizeof(rec));
                         InoChunk ch{};
                         ch.startIno = Be32ToCpu(rec.ir_startino);
+                        if ((ch.startIno >> sb_.sb_inopblog) >= agBlocks_) return false;
+                        if (inopblock > 0 && (ch.startIno % inopblock) != 0) return false;
                         const uint32_t rawWord = Be32ToCpu(rec.ir_freecount);
                         if (spinodes) {
                             ch.holeMask = static_cast<uint16_t>((rawWord >> 16) & 0xFFFFU);
@@ -998,11 +1018,23 @@ private:
             const uint32_t childAgbno = Be32ToCpu(rawPtr);
             if (!traverseShortBtreeLocked(ag, childAgbno, expectedMagic,
                                           static_cast<uint16_t>(expectedLevel - 1),
-                                          outFreeExtents, outInoChunks, outChildBlocks, false)) {
+                                          outFreeExtents, outInoChunks, outChildBlocks, false,
+                                          visitedBlocks)) {
                 return false;
             }
         }
         return true;
+    }
+
+    bool traverseShortBtreeLocked(uint32_t ag, uint32_t agbno, uint32_t expectedMagic,
+                                  uint16_t expectedLevel,
+                                  std::vector<FreeExtent>* outFreeExtents,
+                                  std::vector<InoChunk>* outInoChunks,
+                                  std::vector<uint32_t>* outChildBlocks,
+                                  bool isRoot) const {
+        std::unordered_set<uint64_t> visited;
+        return traverseShortBtreeLocked(ag, agbno, expectedMagic, expectedLevel,
+                                        outFreeExtents, outInoChunks, outChildBlocks, isRoot, visited);
     }
 
     bool loadAgAllocatorsLocked() {
@@ -1049,9 +1081,14 @@ private:
             st.inoFreeCount = Be32ToCpu(agi.agi_freecount);
             st.newIno = Be32ToCpu(agi.agi_newino);
 
-            // External synthetic read-only images may have zero roots/levels
-            if (st.bnoRoot == 0 || st.bnoLevel == 0 || st.cntRoot == 0 || st.cntLevel == 0 ||
-                st.inoRoot == 0 || st.inoLevel == 0) {
+            // External synthetic read-only images may have zero roots/levels; also guard against 32->16 level truncation
+            if (st.length == 0 || st.length > agBlocks_ ||
+                static_cast<uint64_t>(ag) * agBlocks_ + st.length > totalBlocks_) {
+                return false;
+            }
+            if (st.bnoRoot == 0 || st.bnoLevel == 0 || st.bnoLevel > MAX_BTREE_LEVEL + 1U ||
+                st.cntRoot == 0 || st.cntLevel == 0 || st.cntLevel > MAX_BTREE_LEVEL + 1U ||
+                st.inoRoot == 0 || st.inoLevel == 0 || st.inoLevel > MAX_BTREE_LEVEL + 1U) {
                 return false;
             }
 
@@ -1147,7 +1184,7 @@ private:
             hdr.bb_leftsib = CpuToBe32(XFS_NULLAGBLOCK);
             hdr.bb_rightsib = CpuToBe32(XFS_NULLAGBLOCK);
             hdr.bb_blkno = CpuToBe64((agLinearBase + rootAgbno) * (blockSize_ / 512ULL));
-            std::memcpy(hdr.bb_uuid, sb_.sb_uuid, 16);
+            std::memcpy(hdr.bb_uuid, metaUuid(), 16);
             hdr.bb_owner = CpuToBe32(ag);
             std::memcpy(blk.data(), &hdr, sizeof(hdr));
             for (size_t i = 0; i < sortedRecs.size(); ++i) {
@@ -1163,7 +1200,8 @@ private:
         const size_t numLeaves = childBlocks.size();
         const size_t keySize = (magic == XFS_ABTC_CRC_MAGIC) ? sizeof(XfsAllocRec) : sizeof(uint32_t);
         const size_t maxNodeRecs = payloadBytes / (keySize + sizeof(uint32_t));
-        if (numLeaves == 0 || numLeaves > maxNodeRecs) return false;
+        if (numLeaves == 0 || numLeaves > maxNodeRecs || sortedRecs.empty()) return false;
+        if (sortedRecs.size() > numLeaves * maxLeafRecs) return false;
 
         std::vector<uint8_t> rootBlk(blockSize_, 0);
         XfsBtreeSblockV5 rhdr{};
@@ -1173,14 +1211,18 @@ private:
         rhdr.bb_leftsib = CpuToBe32(XFS_NULLAGBLOCK);
         rhdr.bb_rightsib = CpuToBe32(XFS_NULLAGBLOCK);
         rhdr.bb_blkno = CpuToBe64((agLinearBase + rootAgbno) * (blockSize_ / 512ULL));
-        std::memcpy(rhdr.bb_uuid, sb_.sb_uuid, 16);
+        std::memcpy(rhdr.bb_uuid, metaUuid(), 16);
         rhdr.bb_owner = CpuToBe32(ag);
         std::memcpy(rootBlk.data(), &rhdr, sizeof(rhdr));
 
         const size_t ptrsOff = sizeof(XfsBtreeSblockV5) + maxNodeRecs * keySize;
         size_t idx = 0;
         for (size_t l = 0; l < numLeaves; ++l) {
-            const size_t count = std::min<size_t>(maxLeafRecs, sortedRecs.size() - idx);
+            if (idx >= sortedRecs.size()) return false;
+            const size_t remLeaves = numLeaves - l;
+            const size_t remRecs = sortedRecs.size() - idx;
+            const size_t count = std::min<size_t>(maxLeafRecs, (remRecs + remLeaves - 1) / remLeaves);
+            if (count == 0) return false;
             std::vector<uint8_t> leafBlk(blockSize_, 0);
             XfsBtreeSblockV5 lhdr{};
             lhdr.bb_magic = CpuToBe32(magic);
@@ -1189,7 +1231,7 @@ private:
             lhdr.bb_leftsib = CpuToBe32(l > 0 ? childBlocks[l - 1] : XFS_NULLAGBLOCK);
             lhdr.bb_rightsib = CpuToBe32(l + 1 < numLeaves ? childBlocks[l + 1] : XFS_NULLAGBLOCK);
             lhdr.bb_blkno = CpuToBe64((agLinearBase + childBlocks[l]) * (blockSize_ / 512ULL));
-            std::memcpy(lhdr.bb_uuid, sb_.sb_uuid, 16);
+            std::memcpy(lhdr.bb_uuid, metaUuid(), 16);
             lhdr.bb_owner = CpuToBe32(ag);
             std::memcpy(leafBlk.data(), &lhdr, sizeof(lhdr));
 
@@ -1215,6 +1257,7 @@ private:
 
             idx += count;
         }
+        if (idx != sortedRecs.size()) return false;
 
         Crc32c::StampLittleEndian(rootBlk, offsetof(XfsBtreeSblockV5, bb_crc));
         outLevel = 2;
@@ -1233,29 +1276,46 @@ private:
         CoalesceFreeExtents(st.freeExtents);
 
         const size_t maxLeafRecs = (blockSize_ - sizeof(XfsBtreeSblockV5)) / sizeof(XfsAllocRec);
-        if (st.freeExtents.size() > maxLeafRecs) {
-            // Allocate child leaf blocks for both AB3B and AB3C from AG free space
-            size_t leavesNeeded = (st.freeExtents.size() + maxLeafRecs - 1) / maxLeafRecs;
-            for (size_t i = 0; i < leavesNeeded; ++i) {
+        // Iteratively converge child leaf count so AB3B & AB3C cover 100% of freeExtents with 0 dropped/empty leaves
+        for (int iter = 0; iter < 8; ++iter) {
+            const size_t needed = (st.freeExtents.size() > maxLeafRecs)
+                ? ((st.freeExtents.size() + maxLeafRecs - 1) / maxLeafRecs)
+                : 0U;
+            if (needed == st.bnoChildBlocks.size() && needed == st.cntChildBlocks.size()) {
+                break;
+            }
+            while (st.bnoChildBlocks.size() < needed) {
                 uint32_t b = 0;
                 if (!PopSingleAgBlockFromFreeList(st.freeExtents, b)) return false;
                 st.bnoChildBlocks.push_back(b);
             }
-            leavesNeeded = (st.freeExtents.size() + maxLeafRecs - 1) / maxLeafRecs;
-            for (size_t i = 0; i < leavesNeeded; ++i) {
+            while (st.cntChildBlocks.size() < needed) {
                 uint32_t b = 0;
                 if (!PopSingleAgBlockFromFreeList(st.freeExtents, b)) return false;
                 st.cntChildBlocks.push_back(b);
             }
-            CoalesceFreeExtents(st.freeExtents);
-            const size_t finalLeaves = std::max<size_t>(1, (st.freeExtents.size() + maxLeafRecs - 1) / maxLeafRecs);
-            while (st.bnoChildBlocks.size() > finalLeaves) {
+            while (st.bnoChildBlocks.size() > needed) {
                 st.freeExtents.push_back({st.bnoChildBlocks.back(), 1});
                 st.bnoChildBlocks.pop_back();
             }
-            while (st.cntChildBlocks.size() > finalLeaves) {
+            while (st.cntChildBlocks.size() > needed) {
                 st.freeExtents.push_back({st.cntChildBlocks.back(), 1});
                 st.cntChildBlocks.pop_back();
+            }
+            CoalesceFreeExtents(st.freeExtents);
+        }
+        // Final safety check: if returning blocks pushed freeExtents slightly above capacity, allocate extra leaf(s)
+        if (st.freeExtents.size() > maxLeafRecs || !st.bnoChildBlocks.empty()) {
+            const size_t needed = std::max<size_t>(1U, (st.freeExtents.size() + maxLeafRecs - 1) / maxLeafRecs);
+            while (st.bnoChildBlocks.size() < needed) {
+                uint32_t b = 0;
+                if (!PopSingleAgBlockFromFreeList(st.freeExtents, b)) return false;
+                st.bnoChildBlocks.push_back(b);
+            }
+            while (st.cntChildBlocks.size() < needed) {
+                uint32_t b = 0;
+                if (!PopSingleAgBlockFromFreeList(st.freeExtents, b)) return false;
+                st.cntChildBlocks.push_back(b);
             }
             CoalesceFreeExtents(st.freeExtents);
         }
@@ -1340,7 +1400,7 @@ private:
             hdr.bb_leftsib = CpuToBe32(XFS_NULLAGBLOCK);
             hdr.bb_rightsib = CpuToBe32(XFS_NULLAGBLOCK);
             hdr.bb_blkno = CpuToBe64((agLinearBase + st.inoRoot) * (blockSize_ / 512ULL));
-            std::memcpy(hdr.bb_uuid, sb_.sb_uuid, 16);
+            std::memcpy(hdr.bb_uuid, metaUuid(), 16);
             hdr.bb_owner = CpuToBe32(ag);
             std::memcpy(blk.data(), &hdr, sizeof(hdr));
             const bool spinodes = hasSpinodes();
@@ -1365,12 +1425,21 @@ private:
             const size_t leavesNeeded = (st.inoChunks.size() + maxLeafRecs - 1) / maxLeafRecs;
             const size_t maxNodeRecs = payloadBytes / (sizeof(uint32_t) + sizeof(uint32_t));
             if (leavesNeeded > maxNodeRecs) return false;
+            bool freeSpaceChanged = false;
             while (st.inoChildBlocks.size() < leavesNeeded) {
                 uint32_t b = 0;
                 if (!PopSingleAgBlockFromFreeList(st.freeExtents, b)) return false;
                 st.inoChildBlocks.push_back(b);
+                freeSpaceChanged = true;
             }
-            if (!persistAgFreeSpaceLocked(ag)) return false;
+            while (st.inoChildBlocks.size() > leavesNeeded) {
+                st.freeExtents.push_back({st.inoChildBlocks.back(), 1});
+                st.inoChildBlocks.pop_back();
+                freeSpaceChanged = true;
+            }
+            if (freeSpaceChanged) {
+                if (!persistAgFreeSpaceLocked(ag)) return false;
+            }
 
             std::vector<uint8_t> rootBlk(blockSize_, 0);
             XfsBtreeSblockV5 rhdr{};
@@ -1380,7 +1449,7 @@ private:
             rhdr.bb_leftsib = CpuToBe32(XFS_NULLAGBLOCK);
             rhdr.bb_rightsib = CpuToBe32(XFS_NULLAGBLOCK);
             rhdr.bb_blkno = CpuToBe64((agLinearBase + st.inoRoot) * (blockSize_ / 512ULL));
-            std::memcpy(rhdr.bb_uuid, sb_.sb_uuid, 16);
+            std::memcpy(rhdr.bb_uuid, metaUuid(), 16);
             rhdr.bb_owner = CpuToBe32(ag);
             std::memcpy(rootBlk.data(), &rhdr, sizeof(rhdr));
 
@@ -1396,7 +1465,7 @@ private:
                 lhdr.bb_leftsib = CpuToBe32(l > 0 ? st.inoChildBlocks[l - 1] : XFS_NULLAGBLOCK);
                 lhdr.bb_rightsib = CpuToBe32(l + 1 < leavesNeeded ? st.inoChildBlocks[l + 1] : XFS_NULLAGBLOCK);
                 lhdr.bb_blkno = CpuToBe64((agLinearBase + st.inoChildBlocks[l]) * (blockSize_ / 512ULL));
-                std::memcpy(lhdr.bb_uuid, sb_.sb_uuid, 16);
+                std::memcpy(lhdr.bb_uuid, metaUuid(), 16);
                 lhdr.bb_owner = CpuToBe32(ag);
                 std::memcpy(leafBlk.data(), &lhdr, sizeof(lhdr));
 
@@ -1453,7 +1522,7 @@ private:
         agi.agi_newino = CpuToBe32(st.newIno);
         agi.agi_dirino = CpuToBe32(XFS_NULLAGINO);
         for (uint32_t& u : agi.agi_unlinked) u = CpuToBe32(XFS_NULLAGINO);
-        std::memcpy(agi.agi_uuid, sb_.sb_uuid, 16);
+        std::memcpy(agi.agi_uuid, metaUuid(), 16);
         std::memcpy(agiSec.data(), &agi, sizeof(agi));
         Crc32c::StampLittleEndian(agiSec, offsetof(XfsAgi, agi_crc));
         if (!device_->writeBytes(agBaseByte + 2ULL * sectSize_, sectSize_, agiSec.data())) return false;
@@ -1609,16 +1678,38 @@ private:
         cleared.di_version = 3;
         cleared.di_format = XFS_DINODE_FMT_EXTENTS;
         cleared.di_ino = CpuToBe64(ino);
-        std::memcpy(cleared.di_uuid, sb_.sb_uuid, 16);
+        std::memcpy(cleared.di_uuid, metaUuid(), 16);
         if (!writeInodeLocked(ino, cleared, {})) return false;
 
+        const uint32_t rootAg = static_cast<uint32_t>(rootIno_ >> shift);
+        const uint32_t rootAgino = static_cast<uint32_t>(rootIno_ & ((1ULL << shift) - 1ULL));
+        const uint32_t inopblock = blockSize_ / inodeSize_;
+        const uint32_t chunkBlocks = 64U / inopblock;
+
         auto& st = agState_[ag];
-        for (auto& ch : st.inoChunks) {
-            if (agino >= ch.startIno && agino < ch.startIno + 64U) {
-                const uint32_t bit = agino - ch.startIno;
-                if ((ch.freeMask & (1ULL << bit)) != 0) return false; // already free
-                ch.freeMask |= (1ULL << bit);
-                ch.freeCount += 1;
+        for (auto it = st.inoChunks.begin(); it != st.inoChunks.end(); ++it) {
+            if (agino >= it->startIno && agino < it->startIno + 64U) {
+                const uint32_t bit = agino - it->startIno;
+                if ((it->freeMask & (1ULL << bit)) != 0) return false; // already free
+                it->freeMask |= (1ULL << bit);
+                it->freeCount += 1;
+
+                // Standard XFS v5 noikeep reclamation: if a dynamically allocated 64-inode chunk
+                // (not containing rootIno_) becomes 100% free, return its blocks to AG free space!
+                const bool containsRoot = (ag == rootAg && rootAgino >= it->startIno && rootAgino < it->startIno + 64U);
+                if (!containsRoot && it->count == 64 && it->holeMask == 0 &&
+                    it->freeCount == 64 && it->freeMask == ~0ULL &&
+                    inopblock > 0 && (it->startIno % inopblock) == 0) {
+                    const uint32_t startIno = it->startIno;
+                    const uint32_t chunkAgbno = startIno >> sb_.sb_inopblog;
+                    st.inoChunks.erase(it);
+                    if (st.newIno >= startIno && st.newIno < startIno + 64U) {
+                        st.newIno = st.inoChunks.empty() ? XFS_NULLAGINO : st.inoChunks.back().startIno;
+                    }
+                    if (!persistAgInobtLocked(ag)) return false;
+                    return freeLinearBlocksLocked(static_cast<uint64_t>(ag) * agBlocks_ + chunkAgbno, chunkBlocks);
+                }
+
                 return persistAgInobtLocked(ag);
             }
         }
@@ -1644,6 +1735,8 @@ private:
         if (Be16ToCpu(rawMagic) != XFS_DINODE_MAGIC) return false;
 
         const uint8_t version = inodeRaw[4];
+        if (version < 1 || version > 3) return false;
+        if (isV5() && version != 3) return false;
         const size_t forkOffset = (version >= 3) ? sizeof(XfsDinode) : 100U;
         if (forkOffset > inodeSize_) return false;
 
@@ -1687,7 +1780,7 @@ private:
         di.di_magic = CpuToBe16(XFS_DINODE_MAGIC);
         di.di_version = 3;
         di.di_ino = CpuToBe64(ino);
-        std::memcpy(di.di_uuid, sb_.sb_uuid, 16);
+        std::memcpy(di.di_uuid, metaUuid(), 16);
         di.di_crc = 0;
 
         std::vector<uint8_t> raw(inodeSize_, 0);
@@ -1722,9 +1815,13 @@ private:
 
     bool traverseBmbtBlockLocked(uint64_t ownerIno, uint64_t childFsbno, uint16_t expectedLevel,
                                  std::vector<XfsExtentInfo>& outExtents,
-                                 std::vector<uint64_t>* outBtreeLinearBlocks) const {
+                                 std::vector<uint64_t>* outBtreeLinearBlocks,
+                                 std::unordered_set<uint64_t>& visitedBlocks) const {
         uint64_t linearBlk = 0;
         if (!fsBlockToLinear(childFsbno, linearBlk)) return false;
+        if (visitedBlocks.size() >= MAX_BTREE_BLOCKS || !visitedBlocks.insert(linearBlk).second) {
+            return false;
+        }
 
         std::vector<uint8_t> blkData(blockSize_, 0);
         if (!device_->readBytes(linearBlk * static_cast<uint64_t>(blockSize_), blockSize_, blkData.data())) {
@@ -1738,6 +1835,7 @@ private:
 
         size_t hdrSize = 0;
         if (magic == XFS_BMAP_MAGIC) {
+            if (isV5()) return false;
             hdrSize = sizeof(XfsBtreeLblockV4);
         } else if (magic == XFS_BMAP_CRC_MAGIC) {
             hdrSize = sizeof(XfsBtreeLblockV5);
@@ -1787,7 +1885,7 @@ private:
             uint64_t rawPtr = 0;
             std::memcpy(&rawPtr, blkData.data() + ptrsOffset + static_cast<size_t>(i) * sizeof(uint64_t), sizeof(rawPtr));
             if (!traverseBmbtBlockLocked(ownerIno, Be64ToCpu(rawPtr), static_cast<uint16_t>(level - 1),
-                                         outExtents, outBtreeLinearBlocks)) {
+                                         outExtents, outBtreeLinearBlocks, visitedBlocks)) {
                 return false;
             }
         }
@@ -1824,12 +1922,13 @@ private:
             const size_t maxRecs = (fork.size() - sizeof(XfsBmdrBlock)) / (sizeof(uint64_t) + sizeof(uint64_t));
             if (numrecs == 0 || numrecs > maxRecs) return false;
 
+            std::unordered_set<uint64_t> visitedBlocks;
             const size_t ptrsOffset = sizeof(XfsBmdrBlock) + maxRecs * sizeof(uint64_t);
             for (uint16_t i = 0; i < numrecs; ++i) {
                 uint64_t rawPtr = 0;
                 std::memcpy(&rawPtr, fork.data() + ptrsOffset + static_cast<size_t>(i) * sizeof(uint64_t), sizeof(rawPtr));
                 if (!traverseBmbtBlockLocked(ownerIno, Be64ToCpu(rawPtr), static_cast<uint16_t>(level - 1),
-                                             outExtents, outBtreeLinearBlocks)) {
+                                             outExtents, outBtreeLinearBlocks, visitedBlocks)) {
                     return false;
                 }
             }
@@ -1877,6 +1976,12 @@ private:
         for (const auto& e : extents) dataBlocks += e.blockCount;
 
         std::vector<uint64_t> newBtreeBlocks;
+        auto rollbackNewBtree = [&]() {
+            for (uint64_t b : newBtreeBlocks) {
+                freeLinearBlocksLocked(b, 1);
+            }
+            newBtreeBlocks.clear();
+        };
 
         if (extents.size() <= maxInlineExtents) {
             outFork.assign(extents.size() * sizeof(XfsBmbtRec), 0);
@@ -1910,9 +2015,16 @@ private:
             for (size_t l = 0; l < leafCount; ++l) {
                 uint64_t lin = 0;
                 uint32_t got = 0;
-                if (!allocBlocksLocked(1, preferredAg, lin, got, true) || got != 1) return false;
+                if (!allocBlocksLocked(1, preferredAg, lin, got, true) || got != 1) {
+                    rollbackNewBtree();
+                    return false;
+                }
                 uint64_t fsbno = 0;
-                if (!linearToFsBlock(lin, fsbno)) return false;
+                if (!linearToFsBlock(lin, fsbno)) {
+                    freeLinearBlocksLocked(lin, 1);
+                    rollbackNewBtree();
+                    return false;
+                }
                 curLevel[l] = {extents[l * maxLeafRecs].logicalBlock, fsbno, lin};
                 newBtreeBlocks.push_back(lin);
             }
@@ -1928,20 +2040,24 @@ private:
                 hdr.bb_leftsib = CpuToBe64(l > 0 ? curLevel[l - 1].fsbno : XFS_NULLFSBLOCK);
                 hdr.bb_rightsib = CpuToBe64(l + 1 < leafCount ? curLevel[l + 1].fsbno : XFS_NULLFSBLOCK);
                 hdr.bb_blkno = CpuToBe64(curLevel[l].linearBlk * (blockSize_ / 512ULL));
-                std::memcpy(hdr.bb_uuid, sb_.sb_uuid, 16);
+                std::memcpy(hdr.bb_uuid, metaUuid(), 16);
                 hdr.bb_owner = CpuToBe64(ownerIno);
                 std::memcpy(blk.data(), &hdr, sizeof(hdr));
 
                 for (size_t i = 0; i < cnt; ++i) {
                     const auto& e = extents[startIdx + i];
                     uint64_t fsbno = 0;
-                    if (!linearToFsBlock(e.physicalBlock, fsbno)) return false;
+                    if (!linearToFsBlock(e.physicalBlock, fsbno)) {
+                        rollbackNewBtree();
+                        return false;
+                    }
                     XfsBmbtRec rec{};
                     rec.Pack(e.logicalBlock, fsbno, e.blockCount, e.unwritten);
                     std::memcpy(blk.data() + hdrSize + i * sizeof(rec), &rec, sizeof(rec));
                 }
                 Crc32c::StampLittleEndian(blk, offsetof(XfsBtreeLblockV5, bb_crc));
                 if (!device_->writeBytes(curLevel[l].linearBlk * blockSize_, blockSize_, blk.data())) {
+                    rollbackNewBtree();
                     return false;
                 }
             }
@@ -1949,15 +2065,25 @@ private:
             // Internal BMA3 levels until top fits in inode root (<= maxRootRecs = 20)
             uint16_t level = 1;
             while (curLevel.size() > maxRootRecs) {
-                if (level >= MAX_BTREE_LEVEL) return false;
+                if (level >= MAX_BTREE_LEVEL) {
+                    rollbackNewBtree();
+                    return false;
+                }
                 const size_t parentCount = (curLevel.size() + maxNodeRecs - 1) / maxNodeRecs;
                 std::vector<BtreeNodeRef> nextLevel(parentCount);
                 for (size_t p = 0; p < parentCount; ++p) {
                     uint64_t lin = 0;
                     uint32_t got = 0;
-                    if (!allocBlocksLocked(1, preferredAg, lin, got, true) || got != 1) return false;
+                    if (!allocBlocksLocked(1, preferredAg, lin, got, true) || got != 1) {
+                        rollbackNewBtree();
+                        return false;
+                    }
                     uint64_t fsbno = 0;
-                    if (!linearToFsBlock(lin, fsbno)) return false;
+                    if (!linearToFsBlock(lin, fsbno)) {
+                        freeLinearBlocksLocked(lin, 1);
+                        rollbackNewBtree();
+                        return false;
+                    }
                     nextLevel[p] = {curLevel[p * maxNodeRecs].startOff, fsbno, lin};
                     newBtreeBlocks.push_back(lin);
                 }
@@ -1974,7 +2100,7 @@ private:
                     hdr.bb_leftsib = CpuToBe64(p > 0 ? nextLevel[p - 1].fsbno : XFS_NULLFSBLOCK);
                     hdr.bb_rightsib = CpuToBe64(p + 1 < parentCount ? nextLevel[p + 1].fsbno : XFS_NULLFSBLOCK);
                     hdr.bb_blkno = CpuToBe64(nextLevel[p].linearBlk * (blockSize_ / 512ULL));
-                    std::memcpy(hdr.bb_uuid, sb_.sb_uuid, 16);
+                    std::memcpy(hdr.bb_uuid, metaUuid(), 16);
                     hdr.bb_owner = CpuToBe64(ownerIno);
                     std::memcpy(blk.data(), &hdr, sizeof(hdr));
 
@@ -1986,6 +2112,7 @@ private:
                     }
                     Crc32c::StampLittleEndian(blk, offsetof(XfsBtreeLblockV5, bb_crc));
                     if (!device_->writeBytes(nextLevel[p].linearBlk * blockSize_, blockSize_, blk.data())) {
+                        rollbackNewBtree();
                         return false;
                     }
                 }
@@ -2029,8 +2156,9 @@ private:
         const uint64_t fileSize = Be64ToCpu(inode.di_size);
         if (fileOffset >= fileSize) return true;
 
-        const size_t bytesToRead = static_cast<size_t>(
-            std::min<uint64_t>(static_cast<uint64_t>(size), fileSize - fileOffset));
+        const uint64_t avail64 = std::min<uint64_t>(static_cast<uint64_t>(size), fileSize - fileOffset);
+        if (avail64 > MAX_SINGLE_READ_SIZE) return false;
+        const size_t bytesToRead = static_cast<size_t>(avail64);
         outData.resize(bytesToRead);
         if (bytesToRead == 0) return true;
 
@@ -2131,9 +2259,11 @@ private:
         bool isBlockDir = false;
         bool isV5Dir = false;
         if (magic == XFS_DIR2_BLOCK_MAGIC) {
+            if (isV5()) return false;
             hdrSize = 16;
             isBlockDir = true;
         } else if (magic == XFS_DIR2_DATA_MAGIC) {
+            if (isV5()) return false;
             hdrSize = 16;
         } else if (magic == XFS_DIR3_BLOCK_MAGIC) {
             hdrSize = 64;
@@ -2226,19 +2356,22 @@ private:
         const bool ftypeOn = hasFtype();
 
         // 1. Shortform Directory (XFS_DINODE_FMT_LOCAL)
-        if (dirInode.di_format == XFS_DINODE_FMT_LOCAL && fork.size() >= sizeof(XfsDir2SfHdr)) {
-            outEntries.push_back({dirIno, ".", XFS_DIR3_FT_DIR});
+        if (dirInode.di_format == XFS_DINODE_FMT_LOCAL) {
+            if (fork.size() < sizeof(XfsDir2SfHdr)) return false;
 
             XfsDir2SfHdr hdr{};
             std::memcpy(&hdr, fork.data(), sizeof(hdr));
             const uint8_t count = hdr.count;
             const bool use64Ino = (hdr.i8count != 0);
+            if (use64Ino && fork.size() < 10) return false;
+
+            outEntries.push_back({dirIno, ".", XFS_DIR3_FT_DIR});
             uint64_t parentIno = 0;
             if (!use64Ino) {
                 uint32_t p32 = 0;
                 std::memcpy(&p32, hdr.parent, 4);
                 parentIno = Be32ToCpu(p32);
-            } else if (fork.size() >= 10) {
+            } else {
                 uint64_t p64 = 0;
                 std::memcpy(&p64, fork.data() + 2, 8);
                 parentIno = Be64ToCpu(p64);
@@ -2247,29 +2380,29 @@ private:
 
             size_t offset = use64Ino ? 10 : sizeof(XfsDir2SfHdr);
             for (uint8_t i = 0; i < count; ++i) {
-                if (offset + 3 > fork.size()) break;
+                if (offset + 3 > fork.size()) return false;
                 const uint8_t namelen = fork[offset];
                 offset += 3; // namelen (1) + offset tag (2)
-                if (namelen == 0 || offset + namelen > fork.size()) break;
+                if (namelen == 0 || offset + namelen > fork.size()) return false;
 
                 std::string name(reinterpret_cast<const char*>(fork.data() + offset), namelen);
                 offset += namelen;
 
                 uint8_t ftype = XFS_DIR3_FT_UNKNOWN;
                 if (ftypeOn) {
-                    if (offset + 1 > fork.size()) break;
+                    if (offset + 1 > fork.size()) return false;
                     ftype = fork[offset++];
                 }
 
                 uint64_t entryIno = 0;
                 if (!use64Ino) {
-                    if (offset + 4 > fork.size()) break;
+                    if (offset + 4 > fork.size()) return false;
                     uint32_t ino32 = 0;
                     std::memcpy(&ino32, fork.data() + offset, 4);
                     entryIno = Be32ToCpu(ino32);
                     offset += 4;
                 } else {
-                    if (offset + 8 > fork.size()) break;
+                    if (offset + 8 > fork.size()) return false;
                     uint64_t ino64 = 0;
                     std::memcpy(&ino64, fork.data() + offset, 8);
                     entryIno = Be64ToCpu(ino64);
@@ -2328,8 +2461,10 @@ private:
             // Also verify any v5 leaf/node blocks at [32 GiB, 64 GiB) and freeindex blocks at >= 64 GiB
             for (const auto& e : extents) {
                 if (e.logicalBlock >= leafStartLogicalBlk) {
+                    if (e.unwritten || (e.blockCount % dirBlocksPerEntry) != 0) return false;
                     const bool isFree = (e.logicalBlock >= freeStartLogicalBlk);
-                    for (uint64_t i = 0; i < e.blockCount; i += dirBlocksPerEntry) {
+                    for (uint64_t i = 0; i + dirBlocksPerEntry <= e.blockCount; i += dirBlocksPerEntry) {
+                        if (e.physicalBlock + i + dirBlocksPerEntry > totalBlocks_) return false;
                         if (!verifyDir3LeafBlockLocked(dirIno, e.physicalBlock + i, dirBlkSize, isFree)) {
                             return false;
                         }
@@ -2342,9 +2477,7 @@ private:
             return true;
         }
 
-        outEntries.push_back({dirIno, ".", XFS_DIR3_FT_DIR});
-        outEntries.push_back({dirIno, "..", XFS_DIR3_FT_DIR});
-        return true;
+        return false;
     }
 
     // Rewrite directory dirIno on disk in optimal XFS v5 format:
@@ -2390,7 +2523,7 @@ private:
         dirDi.di_ctime_sec = CpuToBe32(nowSec);
         dirDi.di_changecount = CpuToBe64(Be64ToCpu(dirDi.di_changecount) + 1ULL);
 
-        if (userEntries.size() <= 255 && sfSize <= maxForkSize) {
+        if (userEntries.size() <= (need64 ? 254U : 255U) && sfSize <= maxForkSize) {
             std::vector<uint8_t> sf;
             sf.reserve(sfSize);
             sf.push_back(static_cast<uint8_t>(userEntries.size()));
@@ -2408,9 +2541,8 @@ private:
             uint16_t fakeTag = 64 + 16 + 16; // Synthetic block-dir offset tag
             for (const auto& e : userEntries) {
                 sf.push_back(static_cast<uint8_t>(e.name.size()));
-                uint16_t tagBe = CpuToBe16(fakeTag);
-                sf.push_back(static_cast<uint8_t>(tagBe & 0xFF));
-                sf.push_back(static_cast<uint8_t>((tagBe >> 8) & 0xFF));
+                sf.push_back(static_cast<uint8_t>((fakeTag >> 8) & 0xFFU));
+                sf.push_back(static_cast<uint8_t>(fakeTag & 0xFFU));
                 sf.insert(sf.end(), e.name.begin(), e.name.end());
                 if (ftypeOn) sf.push_back(e.fileType);
                 if (!need64) {
@@ -2422,7 +2554,7 @@ private:
                     const auto* b = reinterpret_cast<const uint8_t*>(&i64);
                     sf.insert(sf.end(), b, b + 8);
                 }
-                fakeTag = static_cast<uint16_t>(fakeTag + ((9 + e.name.size() + 1 + 2 + 7) & ~size_t(7)));
+                fakeTag = static_cast<uint16_t>(fakeTag + ((9 + e.name.size() + (ftypeOn ? 1U : 0U) + 2 + 7) & ~size_t(7)));
             }
 
             dirDi.di_format = XFS_DINODE_FMT_LOCAL;
@@ -2463,7 +2595,7 @@ private:
             XfsDir3DataHdr hdr{};
             hdr.hdr.magic = CpuToBe32(XFS_DIR3_BLOCK_MAGIC);
             hdr.hdr.blkno = CpuToBe64(newLin * (blockSize_ / 512ULL));
-            std::memcpy(hdr.hdr.uuid, sb_.sb_uuid, 16);
+            std::memcpy(hdr.hdr.uuid, metaUuid(), 16);
             hdr.hdr.owner = CpuToBe64(dirIno);
 
             size_t pos = sizeof(XfsDir3DataHdr);
@@ -2512,13 +2644,22 @@ private:
             std::memcpy(blk.data() + dirBlkSize - sizeof(tail), &tail, sizeof(tail));
             Crc32c::StampLittleEndian(blk, offsetof(XfsDir3BlkHdr, crc));
 
-            if (!device_->writeBytes(newLin * blockSize_, dirBlkSize, blk.data())) return false;
+            if (!device_->writeBytes(newLin * blockSize_, dirBlkSize, blk.data())) {
+                freeLinearBlocksLocked(newLin, blocksPerDirBlk);
+                return false;
+            }
 
             std::vector<XfsExtentInfo> newExts = {{0, newLin, blocksPerDirBlk, false}};
             std::vector<uint8_t> newFork;
-            if (!writeExtentForkLocked(dirIno, dirAg, dirDi, newExts, newFork, oldBtreeBlocks)) return false;
+            if (!writeExtentForkLocked(dirIno, dirAg, dirDi, newExts, newFork, oldBtreeBlocks)) {
+                freeLinearBlocksLocked(newLin, blocksPerDirBlk);
+                return false;
+            }
             dirDi.di_size = CpuToBe64(dirBlkSize);
-            if (!writeInodeLocked(dirIno, dirDi, newFork)) return false;
+            if (!writeInodeLocked(dirIno, dirDi, newFork)) {
+                freeLinearBlocksLocked(newLin, blocksPerDirBlk);
+                return false;
+            }
             return freeOldDirBlocks();
         }
 
@@ -2569,18 +2710,25 @@ private:
 
         std::vector<XfsExtentInfo> newExts;
         std::vector<uint16_t> bests(dataBlks.size(), 0);
+        auto rollbackNewDirExts = [&]() {
+            for (const auto& e : newExts) {
+                freeLinearBlocksLocked(e.physicalBlock, static_cast<uint32_t>(e.blockCount));
+            }
+            newExts.clear();
+        };
 
         for (size_t b = 0; b < dataBlks.size(); ++b) {
             uint64_t lin = 0;
             uint32_t got = 0;
             if (!allocBlocksLocked(blocksPerDirBlk, dirAg, lin, got, true) || got != blocksPerDirBlk) {
+                rollbackNewDirExts();
                 return false;
             }
             auto& d = dataBlks[b];
             XfsDir3DataHdr hdr{};
             hdr.hdr.magic = CpuToBe32(XFS_DIR3_DATA_MAGIC);
             hdr.hdr.blkno = CpuToBe64(lin * (blockSize_ / 512ULL));
-            std::memcpy(hdr.hdr.uuid, sb_.sb_uuid, 16);
+            std::memcpy(hdr.hdr.uuid, metaUuid(), 16);
             hdr.hdr.owner = CpuToBe64(dirIno);
 
             if (d.pos < dirBlkSize) {
@@ -2597,7 +2745,11 @@ private:
             }
             std::memcpy(d.bytes.data(), &hdr, sizeof(hdr));
             Crc32c::StampLittleEndian(d.bytes, offsetof(XfsDir3BlkHdr, crc));
-            if (!device_->writeBytes(lin * blockSize_, dirBlkSize, d.bytes.data())) return false;
+            if (!device_->writeBytes(lin * blockSize_, dirBlkSize, d.bytes.data())) {
+                freeLinearBlocksLocked(lin, blocksPerDirBlk);
+                rollbackNewDirExts();
+                return false;
+            }
             newExts.push_back({static_cast<uint64_t>(b) * blocksPerDirBlk, lin, blocksPerDirBlk, false});
         }
 
@@ -2612,13 +2764,14 @@ private:
             uint64_t leafLin = 0;
             uint32_t got = 0;
             if (!allocBlocksLocked(blocksPerDirBlk, dirAg, leafLin, got, true) || got != blocksPerDirBlk) {
+                rollbackNewDirExts();
                 return false;
             }
             std::vector<uint8_t> leafBlk(dirBlkSize, 0);
             XfsDir3LeafHdr lhdr{};
             lhdr.info.magic = CpuToBe16(XFS_DIR3_LEAF1_MAGIC);
             lhdr.info.blkno = CpuToBe64(leafLin * (blockSize_ / 512ULL));
-            std::memcpy(lhdr.info.uuid, sb_.sb_uuid, 16);
+            std::memcpy(lhdr.info.uuid, metaUuid(), 16);
             lhdr.info.owner = CpuToBe64(dirIno);
             lhdr.count = CpuToBe16(static_cast<uint16_t>(leafEnts.size()));
             lhdr.stale = 0;
@@ -2636,7 +2789,11 @@ private:
             XfsDir2LeafTail ltail{ CpuToBe32(static_cast<uint32_t>(bests.size())) };
             std::memcpy(leafBlk.data() + dirBlkSize - sizeof(ltail), &ltail, sizeof(ltail));
             Crc32c::StampLittleEndian(leafBlk, offsetof(XfsDa3BlkInfo, crc));
-            if (!device_->writeBytes(leafLin * blockSize_, dirBlkSize, leafBlk.data())) return false;
+            if (!device_->writeBytes(leafLin * blockSize_, dirBlkSize, leafBlk.data())) {
+                freeLinearBlocksLocked(leafLin, blocksPerDirBlk);
+                rollbackNewDirExts();
+                return false;
+            }
             newExts.push_back({leafLogicalBase, leafLin, blocksPerDirBlk, false});
         } else {
             const size_t leafBlks = (leafEnts.size() + multiLeafCap - 1) / multiLeafCap;
@@ -2646,6 +2803,7 @@ private:
                 uint64_t leafLin = 0;
                 uint32_t got = 0;
                 if (!allocBlocksLocked(blocksPerDirBlk, dirAg, leafLin, got, true) || got != blocksPerDirBlk) {
+                    rollbackNewDirExts();
                     return false;
                 }
                 std::vector<uint8_t> leafBlk(dirBlkSize, 0);
@@ -2654,7 +2812,7 @@ private:
                 lhdr.info.back = CpuToBe32(lb > 0 ? static_cast<uint32_t>(lb - 1) : 0U);
                 lhdr.info.magic = CpuToBe16(XFS_DIR3_LEAFN_MAGIC);
                 lhdr.info.blkno = CpuToBe64(leafLin * (blockSize_ / 512ULL));
-                std::memcpy(lhdr.info.uuid, sb_.sb_uuid, 16);
+                std::memcpy(lhdr.info.uuid, metaUuid(), 16);
                 lhdr.info.owner = CpuToBe64(dirIno);
                 lhdr.count = CpuToBe16(static_cast<uint16_t>(cnt));
                 std::memcpy(leafBlk.data(), &lhdr, sizeof(lhdr));
@@ -2663,16 +2821,26 @@ private:
                     std::memcpy(leafBlk.data() + sizeof(lhdr) + i * sizeof(be), &be, sizeof(be));
                 }
                 Crc32c::StampLittleEndian(leafBlk, offsetof(XfsDa3BlkInfo, crc));
-                if (!device_->writeBytes(leafLin * blockSize_, dirBlkSize, leafBlk.data())) return false;
+                if (!device_->writeBytes(leafLin * blockSize_, dirBlkSize, leafBlk.data())) {
+                    freeLinearBlocksLocked(leafLin, blocksPerDirBlk);
+                    rollbackNewDirExts();
+                    return false;
+                }
                 newExts.push_back({leafLogicalBase + lb * blocksPerDirBlk, leafLin, blocksPerDirBlk, false});
                 idx += cnt;
             }
         }
 
         std::vector<uint8_t> newFork;
-        if (!writeExtentForkLocked(dirIno, dirAg, dirDi, newExts, newFork, oldBtreeBlocks)) return false;
+        if (!writeExtentForkLocked(dirIno, dirAg, dirDi, newExts, newFork, oldBtreeBlocks)) {
+            rollbackNewDirExts();
+            return false;
+        }
         dirDi.di_size = CpuToBe64(dataBlks.size() * dirBlkSize);
-        if (!writeInodeLocked(dirIno, dirDi, newFork)) return false;
+        if (!writeInodeLocked(dirIno, dirDi, newFork)) {
+            rollbackNewDirExts();
+            return false;
+        }
         return freeOldDirBlocks();
     }
 
@@ -2948,6 +3116,7 @@ private:
             }
         };
 
+        if (offset > (std::numeric_limits<uint64_t>::max)() - data.size()) return false;
         const uint64_t endOffset = offset + data.size();
         const uint64_t firstBlock = offset / blockSize_;
         const uint64_t lastBlock = (endOffset - 1) / blockSize_;
@@ -3471,7 +3640,8 @@ private:
                 if (bnoRoot != 0 && bnoLvl > 0) {
                     hasRealBtrees = true;
                     std::vector<FreeExtent> bnoExts, cntExts;
-                    if (!traverseShortBtreeLocked(ag, bnoRoot, XFS_ABTB_CRC_MAGIC,
+                    if (bnoLvl > MAX_BTREE_LEVEL + 1U ||
+                        !traverseShortBtreeLocked(ag, bnoRoot, XFS_ABTB_CRC_MAGIC,
                                                   static_cast<uint16_t>(bnoLvl - 1),
                                                   &bnoExts, nullptr, nullptr, true)) {
                         recordErr(report.btreeErrors, "AG " + std::to_string(ag) + " AB3B B+tree corruption");
@@ -3484,7 +3654,8 @@ private:
                         report.scannedBlocks++;
                     }
                     if (cntRoot != 0 && cntLvl > 0) {
-                        if (!traverseShortBtreeLocked(ag, cntRoot, XFS_ABTC_CRC_MAGIC,
+                        if (cntLvl > MAX_BTREE_LEVEL + 1U ||
+                            !traverseShortBtreeLocked(ag, cntRoot, XFS_ABTC_CRC_MAGIC,
                                                       static_cast<uint16_t>(cntLvl - 1),
                                                       &cntExts, nullptr, nullptr, true)) {
                             recordErr(report.btreeErrors, "AG " + std::to_string(ag) + " AB3C B+tree corruption");
@@ -3505,11 +3676,21 @@ private:
                 const uint32_t inoLvl = Be32ToCpu(agi.agi_level);
                 if (inoRoot != 0 && inoLvl > 0) {
                     std::vector<InoChunk> chunks;
-                    if (!traverseShortBtreeLocked(ag, inoRoot, XFS_IBT_CRC_MAGIC,
+                    if (inoLvl > MAX_BTREE_LEVEL + 1U ||
+                        !traverseShortBtreeLocked(ag, inoRoot, XFS_IBT_CRC_MAGIC,
                                                   static_cast<uint16_t>(inoLvl - 1),
                                                   nullptr, &chunks, nullptr, true)) {
                         recordErr(report.btreeErrors, "AG " + std::to_string(ag) + " IAB3 B+tree corruption");
                     } else {
+                        uint64_t chunkInos = 0;
+                        uint64_t chunkFree = 0;
+                        for (const auto& ch : chunks) {
+                            chunkInos += ch.count;
+                            chunkFree += ch.freeCount;
+                        }
+                        if (chunkInos != Be32ToCpu(agi.agi_count) || chunkFree != Be32ToCpu(agi.agi_freecount)) {
+                            recordErr(report.btreeErrors, "AG " + std::to_string(ag) + " IAB3 inode count mismatch with AGI");
+                        }
                         report.scannedBlocks++;
                     }
                 }

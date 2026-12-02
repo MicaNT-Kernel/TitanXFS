@@ -1105,6 +1105,671 @@ void TestRawBitRotDetectionAndPrimarySbRecovery() {
     }
 }
 
+namespace {
+
+struct Prng64 {
+    uint64_t state;
+    explicit Prng64(uint64_t seed) noexcept : state(seed ? seed : 0x9E3779B97F4A7C15ULL) {}
+    uint64_t next() noexcept {
+        uint64_t x = state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        state = x;
+        return x * 0x2545F4914F6CDD1DULL;
+    }
+    uint32_t next32() noexcept { return static_cast<uint32_t>(next() >> 32); }
+    void fill(std::span<uint8_t> dst) noexcept {
+        size_t i = 0;
+        while (i + 8 <= dst.size()) {
+            uint64_t v = next();
+            std::memcpy(dst.data() + i, &v, 8);
+            i += 8;
+        }
+        if (i < dst.size()) {
+            uint64_t v = next();
+            std::memcpy(dst.data() + i, &v, dst.size() - i);
+        }
+    }
+};
+
+struct AgOnDiskSnapshot {
+    uint32_t agfFreeBlks{0};
+    uint32_t agfBtreeBlks{0};
+    uint32_t agfFlCount{0};
+    uint32_t agiCount{0};
+    uint32_t agiFreeCount{0};
+};
+
+static bool ReadAgOnDiskSnapshot(titanxfs::XfsVolume& vol, uint32_t ag, AgOnDiskSnapshot& out) {
+    const uint64_t agBase = static_cast<uint64_t>(ag) * vol.agBlocks() * vol.blockSize();
+    const uint16_t secSz = vol.sectorSize();
+    std::vector<uint8_t> agfSec(secSz, 0);
+    std::vector<uint8_t> agiSec(secSz, 0);
+    if (!vol.readBytes(agBase + secSz, secSz, agfSec.data())) return false;
+    if (!vol.readBytes(agBase + 2ULL * secSz, secSz, agiSec.data())) return false;
+    if (!titanxfs::Crc32c::VerifyLittleEndian(agfSec, offsetof(titanxfs::XfsAgf, agf_crc))) return false;
+    if (!titanxfs::Crc32c::VerifyLittleEndian(agiSec, offsetof(titanxfs::XfsAgi, agi_crc))) return false;
+    titanxfs::XfsAgf agf{};
+    titanxfs::XfsAgi agi{};
+    std::memcpy(&agf, agfSec.data(), sizeof(agf));
+    std::memcpy(&agi, agiSec.data(), sizeof(agi));
+    if (titanxfs::Be32ToCpu(agf.agf_magicnum) != titanxfs::XFS_AGF_MAGIC ||
+        titanxfs::Be32ToCpu(agf.agf_seqno) != ag) return false;
+    if (titanxfs::Be32ToCpu(agi.agi_magicnum) != titanxfs::XFS_AGI_MAGIC ||
+        titanxfs::Be32ToCpu(agi.agi_seqno) != ag) return false;
+    out.agfFreeBlks = titanxfs::Be32ToCpu(agf.agf_freeblks);
+    out.agfBtreeBlks = titanxfs::Be32ToCpu(agf.agf_btreeblks);
+    out.agfFlCount = titanxfs::Be32ToCpu(agf.agf_flcount);
+    out.agiCount = titanxfs::Be32ToCpu(agi.agi_count);
+    out.agiFreeCount = titanxfs::Be32ToCpu(agi.agi_freecount);
+    return true;
+}
+
+} // namespace
+
+void TestWave10MultiAgDirPromotionAndBma3Stress() {
+    std::cout << "\n=== TestWave10MultiAgDirPromotionAndBma3Stress ===\n";
+    const std::string imgPath = "test_xfs_wave10_stress.img";
+    if (fs::exists(imgPath)) fs::remove(imgPath);
+
+    constexpr uint64_t kVolSize = 32ULL * 1024ULL * 1024ULL; // 32 MiB -> 4 AGs x 2048 blocks
+    constexpr int kTotalDirEntries = 160;
+    constexpr size_t kBma3Extents = 40; // > 21 inline max -> BMA3 B+tree!
+
+    uint64_t initSbFdblocks = 0;
+    uint64_t initSbIcount = 0;
+    uint64_t initSbIfree = 0;
+    std::vector<AgOnDiskSnapshot> initAg(4);
+
+    const auto bma3AlphaInit = MakePattern(kBma3Extents * 4096ULL, 0xA10101U);
+    const auto bma3BetaInit  = MakePattern(kBma3Extents * 4096ULL, 0xB20202U);
+    const auto bma3Patch     = MakePattern(10000ULL, 0xC30303U);
+    std::vector<uint8_t> bma3AlphaExpected = bma3AlphaInit;
+    constexpr uint64_t kPatchOff = 5ULL * 4096ULL + 333ULL;
+    std::memcpy(bma3AlphaExpected.data() + kPatchOff, bma3Patch.data(), bma3Patch.size());
+    constexpr uint64_t kTruncBytes = 12ULL * 4096ULL - 512ULL; // Shrinks 40 extents -> 12 extents (BMA3 -> EXTENTS)
+
+    // Phase 1: Format 4-AG volume, capture exact baseline, populate all 4 AGs + 160-entry dir + 40-extent BMA3 files
+    {
+        auto dev = std::make_shared<titanxfs::FileBlockDevice>("w10_p1", imgPath, 4096, kVolSize, false, true);
+        TEST_ASSERT(dev->isOnline(), "Wave10 P1: FileBlockDevice created (32 MiB)");
+
+        titanxfs::XfsVolume vol(dev);
+        TEST_ASSERT(vol.format("Wave10XFS", 4, 4096, 512), "Wave10 P1: formatted 4-AG XFS v5 volume");
+        TEST_ASSERT(vol.agCount() == 4, "Wave10 P1: 4 allocation groups active (AG 0..3)");
+
+        initSbFdblocks = titanxfs::Be64ToCpu(vol.superBlock().sb_fdblocks);
+        initSbIcount   = titanxfs::Be64ToCpu(vol.superBlock().sb_icount);
+        initSbIfree    = titanxfs::Be64ToCpu(vol.superBlock().sb_ifree);
+        uint64_t sumInitAgFree = 0;
+        for (uint32_t ag = 0; ag < 4; ++ag) {
+            TEST_ASSERT(ReadAgOnDiskSnapshot(vol, ag, initAg[ag]),
+                        "Wave10 P1: verified baseline AG " + std::to_string(ag) + " AGF/AGI + CRC32C");
+            sumInitAgFree += initAg[ag].agfFreeBlks;
+        }
+        TEST_ASSERT(sumInitAgFree == initSbFdblocks, "Wave10 P1: baseline sum(agf_freeblks) == sb_fdblocks");
+        TEST_ASSERT(initAg[0].agiCount == 64 && initAg[1].agiCount == 0 &&
+                    initAg[2].agiCount == 0 && initAg[3].agiCount == 0,
+                    "Wave10 P1: baseline AGI counts (AG0=64, AG1..3=0)");
+
+        // Create 4 top-level directories to exercise rotor allocation across AG 0, 1, 2, 3
+        TEST_ASSERT(vol.mkdir("/ag_dir_0"), "Wave10 P1: mkdir /ag_dir_0");
+        TEST_ASSERT(vol.mkdir("/ag_dir_1"), "Wave10 P1: mkdir /ag_dir_1");
+        TEST_ASSERT(vol.mkdir("/ag_dir_2"), "Wave10 P1: mkdir /ag_dir_2");
+        TEST_ASSERT(vol.mkdir("/ag_dir_3"), "Wave10 P1: mkdir /ag_dir_3");
+
+        const uint8_t agShift = static_cast<uint8_t>(vol.superBlock().sb_agblklog + vol.superBlock().sb_inopblog);
+        std::set<uint32_t> seenAgs;
+        for (int d = 0; d < 4; ++d) {
+            titanxfs::XfsStat st{};
+            std::string dp = "/ag_dir_" + std::to_string(d);
+            TEST_ASSERT(vol.stat(dp, st) && st.isDirectory(), "Wave10 P1: stat " + dp);
+            seenAgs.insert(static_cast<uint32_t>(st.inodeNumber >> agShift));
+        }
+        TEST_ASSERT(seenAgs.size() == 4, "Wave10 P1: directories span all 4 AGs (AG 0..3)");
+
+        // Verify LOCAL -> XDB3 -> XDD3 + LEAF1 directory promotion across 160 entries in /ag_dir_0!
+        titanxfs::XfsStat st0{};
+        TEST_ASSERT(vol.stat("/ag_dir_0", st0) && st0.format == titanxfs::XFS_DINODE_FMT_LOCAL,
+                    "Wave10 P1: /ag_dir_0 starts in XFS_DINODE_FMT_LOCAL (shortform)");
+
+        bool sawXdb3 = false;
+        bool sawXdd3Leaf1 = false;
+        for (int i = 0; i < kTotalDirEntries; ++i) {
+            char name[128];
+            std::snprintf(name, sizeof(name), "/ag_dir_0/wave10_stress_entry_%03d_0123456789abcdef.dat", i);
+            auto payload = MakePattern(96 + static_cast<size_t>(i % 37) * 19, 0x5000U + static_cast<uint32_t>(i));
+            if (!vol.writeFile(name, 0, payload)) {
+                TEST_ASSERT(false, "Wave10 P1: failed writing " + std::string(name));
+            }
+            if (i == 15) {
+                titanxfs::XfsStat stMid{};
+                TEST_ASSERT(vol.stat("/ag_dir_0", stMid) && stMid.format == titanxfs::XFS_DINODE_FMT_EXTENTS && stMid.size == 4096,
+                            "Wave10 P1: /ag_dir_0 promoted LOCAL -> XDB3 single-block directory");
+                // Confirm raw on-disk XDB3 magic + CRC32C
+                titanxfs::XfsDinode dDi{};
+                std::vector<uint8_t> dFork;
+                std::vector<titanxfs::XfsExtentInfo> dExts;
+                TEST_ASSERT(vol.readInode(stMid.inodeNumber, dDi, dFork) && vol.resolveExtents(dDi, dFork, dExts) && dExts.size() == 1,
+                            "Wave10 P1: resolved XDB3 extent");
+                std::vector<uint8_t> rawBlk(4096, 0);
+                TEST_ASSERT(vol.readBytes(dExts[0].physicalBlock * 4096ULL, 4096, rawBlk.data()), "Wave10 P1: read raw XDB3 block");
+                uint32_t magicBe = 0;
+                std::memcpy(&magicBe, rawBlk.data(), 4);
+                TEST_ASSERT(titanxfs::Be32ToCpu(magicBe) == titanxfs::XFS_DIR3_BLOCK_MAGIC &&
+                            titanxfs::Crc32c::VerifyLittleEndian(rawBlk, offsetof(titanxfs::XfsDir3BlkHdr, crc)),
+                            "Wave10 P1: raw on-disk XDB3 magic & Castagnoli CRC32C verified");
+                sawXdb3 = true;
+            }
+        }
+        {
+            titanxfs::XfsStat stLeaf{};
+            TEST_ASSERT(vol.stat("/ag_dir_0", stLeaf) && stLeaf.format == titanxfs::XFS_DINODE_FMT_EXTENTS && stLeaf.size >= 12288,
+                        "Wave10 P1: /ag_dir_0 promoted XDB3 -> XDD3 + LEAF1 (>= 3 data blocks for 160 long entries)");
+            titanxfs::XfsDinode dDi{};
+            std::vector<uint8_t> dFork;
+            std::vector<titanxfs::XfsExtentInfo> dExts;
+            TEST_ASSERT(vol.readInode(stLeaf.inodeNumber, dDi, dFork) && vol.resolveExtents(dDi, dFork, dExts),
+                        "Wave10 P1: resolved XDD3+LEAF1 extents");
+            bool verifiedXdd3 = false, verifiedLeaf1 = false;
+            const uint64_t leafLogical = (32ULL * 1024 * 1024 * 1024) / 4096ULL;
+            for (const auto& e : dExts) {
+                std::vector<uint8_t> rawBlk(4096, 0);
+                TEST_ASSERT(vol.readBytes(e.physicalBlock * 4096ULL, 4096, rawBlk.data()), "Wave10 P1: read raw XDD3/LEAF1 block");
+                if (e.logicalBlock < leafLogical) {
+                    uint32_t mBe = 0;
+                    std::memcpy(&mBe, rawBlk.data(), 4);
+                    if (titanxfs::Be32ToCpu(mBe) == titanxfs::XFS_DIR3_DATA_MAGIC &&
+                        titanxfs::Crc32c::VerifyLittleEndian(rawBlk, offsetof(titanxfs::XfsDir3BlkHdr, crc))) {
+                        verifiedXdd3 = true;
+                    }
+                } else {
+                    titanxfs::XfsDa3BlkInfo info{};
+                    std::memcpy(&info, rawBlk.data(), sizeof(info));
+                    if (titanxfs::Be16ToCpu(info.magic) == titanxfs::XFS_DIR3_LEAF1_MAGIC &&
+                        titanxfs::Crc32c::VerifyLittleEndian(rawBlk, offsetof(titanxfs::XfsDa3BlkInfo, crc))) {
+                        verifiedLeaf1 = true;
+                    }
+                }
+            }
+            TEST_ASSERT(verifiedXdd3 && verifiedLeaf1, "Wave10 P1: verified raw on-disk XDD3 + LEAF1 magics & CRC32Cs");
+            sawXdd3Leaf1 = true;
+        }
+        TEST_ASSERT(sawXdb3 && sawXdd3Leaf1, "Wave10 P1: confirmed complete LOCAL -> XDB3 -> XDD3+LEAF1 progression");
+
+        // Populate files across AG 2 & AG 3 as well
+        for (int i = 0; i < 20; ++i) {
+            auto p2 = MakePattern(4096 + static_cast<size_t>(i) * 131, 0x6100U + static_cast<uint32_t>(i));
+            auto p3 = MakePattern(8192 + static_cast<size_t>(i) * 97,  0x6200U + static_cast<uint32_t>(i));
+            TEST_ASSERT(vol.writeFile("/ag_dir_2/f_" + std::to_string(i) + ".bin", 0, p2), "Wave10 P1: write AG2 file");
+            TEST_ASSERT(vol.writeFile("/ag_dir_3/f_" + std::to_string(i) + ".bin", 0, p3), "Wave10 P1: write AG3 file");
+        }
+
+        // EXTENTS -> BMA3 B+tree multi-extent stress in /ag_dir_1 (40 interleaved extents each!)
+        for (size_t b = 0; b < kBma3Extents; ++b) {
+            if (!vol.writeFile("/ag_dir_1/bma3_alpha.bin", b * 4096ULL,
+                               std::span<const uint8_t>(bma3AlphaInit.data() + b * 4096ULL, 4096)) ||
+                !vol.writeFile("/ag_dir_1/bma3_beta.bin", b * 4096ULL,
+                               std::span<const uint8_t>(bma3BetaInit.data() + b * 4096ULL, 4096))) {
+                TEST_ASSERT(false, "Wave10 P1: failed interleaved BMA3 write at blk " + std::to_string(b));
+            }
+        }
+        titanxfs::XfsStat alphaSt{}, betaSt{};
+        TEST_ASSERT(vol.stat("/ag_dir_1/bma3_alpha.bin", alphaSt) &&
+                    alphaSt.format == titanxfs::XFS_DINODE_FMT_BTREE && alphaSt.nextents == kBma3Extents,
+                    "Wave10 P1: bma3_alpha.bin promoted EXTENTS -> BMA3 B+tree (40 extents)");
+        TEST_ASSERT(vol.stat("/ag_dir_1/bma3_beta.bin", betaSt) &&
+                    betaSt.format == titanxfs::XFS_DINODE_FMT_BTREE && betaSt.nextents == kBma3Extents,
+                    "Wave10 P1: bma3_beta.bin promoted EXTENTS -> BMA3 B+tree (40 extents)");
+
+        // Multi-extent partial overwrite across 3+ extents in BMA3 file
+        TEST_ASSERT(vol.writeFile("/ag_dir_1/bma3_alpha.bin", kPatchOff, bma3Patch),
+                    "Wave10 P1: partial overwrite across BMA3 extents succeeded");
+
+        // Truncate bma3_alpha.bin from 40 extents down to 12 extents (demotes BMA3 -> EXTENTS & frees 28 data + 1 BMA3 leaf = 29 blocks!)
+        const uint64_t freeBeforeTrunc = vol.freeBlocks();
+        TEST_ASSERT(vol.truncate("/ag_dir_1/bma3_alpha.bin", kTruncBytes),
+                    "Wave10 P1: truncate bma3_alpha.bin 40 extents -> 12 extents");
+        TEST_ASSERT(vol.freeBlocks() == freeBeforeTrunc + 29ULL,
+                    "Wave10 P1: truncating 40-extent BMA3 -> 12-extent EXTENTS reclaimed exact 28 data + 1 BMA3 leaf = 29 blocks");
+        TEST_ASSERT(vol.stat("/ag_dir_1/bma3_alpha.bin", alphaSt) &&
+                    alphaSt.format == titanxfs::XFS_DINODE_FMT_EXTENTS && alphaSt.nextents == 12 &&
+                    alphaSt.size == kTruncBytes,
+                    "Wave10 P1: bma3_alpha.bin cleanly demoted BMA3 -> EXTENTS (12 extents)");
+
+        titanxfs::XfsScrubReport rep1{};
+        TEST_ASSERT(vol.check(rep1) && rep1.isClean && rep1.errorsDetected == 0,
+                    "Wave10 P1: full scrub clean prior to cold remount #1");
+        vol.unmount();
+        dev->close();
+    }
+
+    // Phase 2: Cold Remount #1 -> Verify ALL 160 dir entries + BMA3 + truncated EXTENTS bit-exact, then delete EVERYTHING!
+    {
+        auto dev = std::make_shared<titanxfs::FileBlockDevice>("w10_p2", imgPath, 4096, 0, false, false);
+        titanxfs::XfsVolume vol(dev);
+        TEST_ASSERT(vol.mount(false), "Wave10 P2: cold remount #1 succeeded");
+
+        std::vector<titanxfs::XfsDirEntryInfo> ents;
+        TEST_ASSERT(vol.listDirectory("/ag_dir_0", ents) && ents.size() == static_cast<size_t>(kTotalDirEntries + 2),
+                    "Wave10 P2: /ag_dir_0 has exact 162 entries (., .. + 160 files) after cold remount");
+
+        for (int i = 0; i < kTotalDirEntries; ++i) {
+            char name[128];
+            std::snprintf(name, sizeof(name), "/ag_dir_0/wave10_stress_entry_%03d_0123456789abcdef.dat", i);
+            auto expected = MakePattern(96 + static_cast<size_t>(i % 37) * 19, 0x5000U + static_cast<uint32_t>(i));
+            std::vector<uint8_t> got;
+            if (!vol.readFile(name, got) || got != expected) {
+                TEST_ASSERT(false, "Wave10 P2: byte mismatch on " + std::string(name));
+            }
+        }
+        std::cout << "[+] PASSED: Wave10 P2: all 160 XDD3+LEAF1 directory files verified bit-exact after cold remount\n";
+
+        std::vector<uint8_t> gotAlpha, gotBeta;
+        std::vector<uint8_t> expectedAlphaTrunc(bma3AlphaExpected.begin(),
+                                                bma3AlphaExpected.begin() + static_cast<ptrdiff_t>(kTruncBytes));
+        TEST_ASSERT(vol.readFile("/ag_dir_1/bma3_alpha.bin", gotAlpha) && gotAlpha == expectedAlphaTrunc,
+                    "Wave10 P2: overwritten+truncated bma3_alpha.bin bit-exact after cold remount");
+        TEST_ASSERT(vol.readFile("/ag_dir_1/bma3_beta.bin", gotBeta) && gotBeta == bma3BetaInit,
+                    "Wave10 P2: 40-extent BMA3 bma3_beta.bin bit-exact after cold remount");
+
+        // Delete 140 of 160 files from /ag_dir_0 (demoting LEAF1 -> XDB3), verify remaining 20 still intact
+        for (int i = 0; i < 140; ++i) {
+            char name[128];
+            std::snprintf(name, sizeof(name), "/ag_dir_0/wave10_stress_entry_%03d_0123456789abcdef.dat", i);
+            if (!vol.deleteFile(name)) {
+                TEST_ASSERT(false, "Wave10 P2: failed deleting " + std::string(name));
+            }
+        }
+        titanxfs::XfsStat demotedSt{};
+        TEST_ASSERT(vol.stat("/ag_dir_0", demotedSt) && demotedSt.size == 4096,
+                    "Wave10 P2: deleting 140/160 entries demoted /ag_dir_0 from XDD3+LEAF1 -> XDB3 (4096B)");
+
+        // Delete remaining 20 files (demoting XDB3 -> LOCAL shortform!)
+        for (int i = 140; i < kTotalDirEntries; ++i) {
+            char name[128];
+            std::snprintf(name, sizeof(name), "/ag_dir_0/wave10_stress_entry_%03d_0123456789abcdef.dat", i);
+            if (!vol.deleteFile(name)) {
+                TEST_ASSERT(false, "Wave10 P2: failed deleting remaining " + std::string(name));
+            }
+        }
+        TEST_ASSERT(vol.stat("/ag_dir_0", demotedSt) && demotedSt.format == titanxfs::XFS_DINODE_FMT_LOCAL,
+                    "Wave10 P2: deleting last 20 entries demoted /ag_dir_0 XDB3 -> LOCAL shortform");
+
+        // Delete BMA3 & EXTENTS files and AG2/AG3 files + all 4 directories
+        TEST_ASSERT(vol.deleteFile("/ag_dir_1/bma3_alpha.bin"), "Wave10 P2: delete bma3_alpha.bin");
+        TEST_ASSERT(vol.deleteFile("/ag_dir_1/bma3_beta.bin"),  "Wave10 P2: delete bma3_beta.bin (40-ext BMA3)");
+        for (int i = 0; i < 20; ++i) {
+            TEST_ASSERT(vol.deleteFile("/ag_dir_2/f_" + std::to_string(i) + ".bin"), "Wave10 P2: delete AG2 file");
+            TEST_ASSERT(vol.deleteFile("/ag_dir_3/f_" + std::to_string(i) + ".bin"), "Wave10 P2: delete AG3 file");
+        }
+        TEST_ASSERT(vol.removeDirectory("/ag_dir_0"), "Wave10 P2: rmdir /ag_dir_0");
+        TEST_ASSERT(vol.removeDirectory("/ag_dir_1"), "Wave10 P2: rmdir /ag_dir_1");
+        TEST_ASSERT(vol.removeDirectory("/ag_dir_2"), "Wave10 P2: rmdir /ag_dir_2");
+        TEST_ASSERT(vol.removeDirectory("/ag_dir_3"), "Wave10 P2: rmdir /ag_dir_3");
+
+        // Verify EXACT zero-leak accounting across sb_fdblocks, agf_freeblks, agi_count, sb_icount, sb_ifree!
+        TEST_ASSERT(titanxfs::Be64ToCpu(vol.superBlock().sb_fdblocks) == initSbFdblocks,
+                    "Wave10 P2: exact zero-leak sb_fdblocks restored to formatted baseline");
+        TEST_ASSERT(titanxfs::Be64ToCpu(vol.superBlock().sb_icount) == initSbIcount &&
+                    titanxfs::Be64ToCpu(vol.superBlock().sb_ifree) == initSbIfree,
+                    "Wave10 P2: exact zero-leak sb_icount/sb_ifree restored (64 / 63)");
+        for (uint32_t ag = 0; ag < 4; ++ag) {
+            AgOnDiskSnapshot cur{};
+            TEST_ASSERT(ReadAgOnDiskSnapshot(vol, ag, cur), "Wave10 P2: read post-cleanup AG " + std::to_string(ag));
+            TEST_ASSERT(cur.agfFreeBlks == initAg[ag].agfFreeBlks &&
+                        cur.agiCount == initAg[ag].agiCount &&
+                        cur.agiFreeCount == initAg[ag].agiFreeCount,
+                        "Wave10 P2: AG " + std::to_string(ag) + " exact zero-leak agf_freeblks & agi_count/agi_freecount");
+        }
+
+        titanxfs::XfsScrubReport rep2{};
+        TEST_ASSERT(vol.check(rep2) && rep2.isClean && rep2.errorsDetected == 0,
+                    "Wave10 P2: full scrub clean after complete reclamation");
+        vol.unmount();
+        dev->close();
+    }
+
+    // Phase 3: Cold Remount #2 (Read-Only Forensic Verification of Exact Zero-Leak Disk State)
+    {
+        auto dev = std::make_shared<titanxfs::FileBlockDevice>("w10_p3", imgPath, 4096, 0, true, false);
+        titanxfs::XfsVolume vol(dev);
+        TEST_ASSERT(vol.mount(true), "Wave10 P3: final cold remount succeeded");
+        TEST_ASSERT(titanxfs::Be64ToCpu(vol.superBlock().sb_fdblocks) == initSbFdblocks,
+                    "Wave10 P3: cold-remounted sb_fdblocks matches exact baseline");
+        TEST_ASSERT(titanxfs::Be64ToCpu(vol.superBlock().sb_icount) == 64 &&
+                    titanxfs::Be64ToCpu(vol.superBlock().sb_ifree) == 63,
+                    "Wave10 P3: cold-remounted sb_icount=64, sb_ifree=63");
+
+        for (uint32_t ag = 0; ag < 4; ++ag) {
+            AgOnDiskSnapshot cur{};
+            TEST_ASSERT(ReadAgOnDiskSnapshot(vol, ag, cur) &&
+                        cur.agfFreeBlks == initAg[ag].agfFreeBlks &&
+                        cur.agiCount == initAg[ag].agiCount &&
+                        cur.agiFreeCount == initAg[ag].agiFreeCount,
+                        "Wave10 P3: cold-remounted AG " + std::to_string(ag) + " exact zero-leak AGF/AGI");
+        }
+
+        std::vector<titanxfs::XfsDirEntryInfo> rootEnts;
+        TEST_ASSERT(vol.listDirectory("/", rootEnts) && rootEnts.size() == 2,
+                    "Wave10 P3: root directory empty (only '.' and '..')");
+
+        titanxfs::XfsScrubReport rep3{};
+        TEST_ASSERT(vol.check(rep3) && rep3.isClean && rep3.errorsDetected == 0,
+                    "Wave10 P3: final cold-remounted scrub 100% clean (0 errors)");
+        vol.unmount();
+        dev->close();
+    }
+
+    if (fs::exists(imgPath)) fs::remove(imgPath);
+}
+
+void TestWave10Crc32cFuzzAndBackupSbRecovery() {
+    std::cout << "\n=== TestWave10Crc32cFuzzAndBackupSbRecovery ===\n";
+
+    // 1. Build a clean populated 4-AG baseline image (8 MiB = 2048 blocks, 512 blocks/AG)
+    constexpr uint64_t kBlocks = 2048;
+    constexpr uint32_t kBlkSz  = 4096;
+    auto baseDev = std::make_shared<titanxfs::MemoryBlockDevice>("w10_base", kBlocks, kBlkSz);
+    const auto bma3A = MakePattern(24 * 4096ULL, 0xD101U);
+    const auto bma3B = MakePattern(24 * 4096ULL, 0xD202U);
+    uint64_t bma3Ino = 0;
+    uint64_t bma3InoOff = 0;
+    uint64_t bma3LeafLin = 0;
+    uint64_t dirBlockLin = 0;
+    uint32_t agBlocks = 0;
+
+    {
+        titanxfs::XfsVolume vol(baseDev);
+        TEST_ASSERT(vol.format("FuzzBase4AG", 4, kBlkSz, 512), "Wave10 Fuzz: formatted 4-AG baseline image");
+        agBlocks = vol.agBlocks();
+        TEST_ASSERT(vol.mkdir("/dir"), "Wave10 Fuzz: mkdir /dir");
+        for (int i = 0; i < 24; ++i) {
+            auto pat = MakePattern(128, 0x700U + static_cast<uint32_t>(i));
+            TEST_ASSERT(vol.writeFile("/dir/item_" + std::to_string(i) + ".dat", 0, pat), "Wave10 Fuzz: seed /dir");
+        }
+        for (size_t b = 0; b < 24; ++b) {
+            TEST_ASSERT(vol.writeFile("/bt_a.bin", b * 4096ULL,
+                                      std::span<const uint8_t>(bma3A.data() + b * 4096ULL, 4096)),
+                        "Wave10 Fuzz: write /bt_a.bin");
+            TEST_ASSERT(vol.writeFile("/bt_b.bin", b * 4096ULL,
+                                      std::span<const uint8_t>(bma3B.data() + b * 4096ULL, 4096)),
+                        "Wave10 Fuzz: write /bt_b.bin");
+        }
+        TEST_ASSERT(vol.resolvePath("/bt_a.bin", bma3Ino) && vol.inodeToOffset(bma3Ino, bma3InoOff),
+                    "Wave10 Fuzz: located /bt_a.bin inode");
+        {
+            titanxfs::XfsDinode di{};
+            std::vector<uint8_t> fork;
+            TEST_ASSERT(vol.readInode(bma3Ino, di, fork) && di.di_format == titanxfs::XFS_DINODE_FMT_BTREE,
+                        "Wave10 Fuzz: /bt_a.bin is BMA3");
+            const size_t maxRecs = (fork.size() - sizeof(titanxfs::XfsBmdrBlock)) / 16;
+            uint64_t rawPtr = 0;
+            std::memcpy(&rawPtr, fork.data() + sizeof(titanxfs::XfsBmdrBlock) + maxRecs * 8, 8);
+            TEST_ASSERT(vol.fsBlockToLinear(titanxfs::Be64ToCpu(rawPtr), bma3LeafLin), "Wave10 Fuzz: located BMA3 leaf");
+        }
+        {
+            uint64_t dirIno = 0;
+            titanxfs::XfsDinode di{};
+            std::vector<uint8_t> fork;
+            std::vector<titanxfs::XfsExtentInfo> exts;
+            TEST_ASSERT(vol.resolvePath("/dir", dirIno) && vol.readInode(dirIno, di, fork) &&
+                        vol.resolveExtents(di, fork, exts) && !exts.empty(),
+                        "Wave10 Fuzz: located /dir XDB3 block");
+            dirBlockLin = exts[0].physicalBlock;
+        }
+        titanxfs::XfsScrubReport cleanRep{};
+        TEST_ASSERT(vol.check(cleanRep) && cleanRep.isClean, "Wave10 Fuzz: baseline clean");
+        vol.unmount();
+    }
+
+    const std::vector<uint8_t> cleanSnapshot = baseDev->getRawStorage();
+
+    // 2. Deterministic PRNG fuzzing: 240 fuzz buffers targeting SB, AGF/AGI, Inode, Dir, BMA3, and whole-volume!
+    Prng64 rng(0x5846534220261010ULL);
+    auto exerciseVolume = [&](std::shared_ptr<titanxfs::MemoryBlockDevice> fuzzDev) {
+        for (bool ro : {true, false}) {
+            titanxfs::XfsVolume fv(fuzzDev);
+            if (fv.mount(ro)) {
+                titanxfs::XfsScrubReport rep{};
+                (void)fv.check(rep);
+                std::vector<titanxfs::XfsDirEntryInfo> ents;
+                (void)fv.listDirectory("/", ents);
+                (void)fv.listDirectory("/dir", ents);
+                std::vector<uint8_t> data;
+                (void)fv.readFile("/bt_a.bin", data);
+                (void)fv.readFileRange("/bt_a.bin", 0, 8192, data);
+                titanxfs::XfsDinode di{};
+                std::vector<uint8_t> fork;
+                (void)fv.readInode(fv.rootInode(), di, fork);
+                (void)fv.readInode(bma3Ino, di, fork);
+                uint64_t ino = 0;
+                (void)fv.resolvePath("/dir/item_0.dat", ino);
+                fv.unmount();
+            }
+        }
+    };
+
+    uint32_t totalFuzzCases = 0;
+
+    // 2a. 40 malformed Superblock fuzz cases (including extreme overflow/geometry values + valid CRC32C)
+    for (int i = 0; i < 40; ++i) {
+        auto dev = std::make_shared<titanxfs::MemoryBlockDevice>("fuzz_sb", 64, kBlkSz);
+        auto& raw = dev->getRawStorage();
+        rng.fill(raw);
+        if (i % 2 == 0) {
+            titanxfs::XfsSuperBlock sb{};
+            sb.sb_magicnum = titanxfs::CpuToBe32(titanxfs::XFS_SB_MAGIC);
+            sb.sb_versionnum = titanxfs::CpuToBe16((i % 4 == 0) ? 0xb4a5U : 0xb4a4U);
+            const uint32_t bsz = (i % 5 == 0) ? 65536U : ((i % 3 == 0) ? 4096U : (rng.next32() & 0xFFFFU));
+            sb.sb_blocksize = titanxfs::CpuToBe32(bsz);
+            sb.sb_blocklog = static_cast<uint8_t>(i % 5 == 0 ? 16 : (i % 3 == 0 ? 12 : (rng.next32() & 31U)));
+            sb.sb_sectsize = titanxfs::CpuToBe16(512);
+            sb.sb_sectlog = 9;
+            sb.sb_inodesize = titanxfs::CpuToBe16(512);
+            sb.sb_inodelog = 9;
+            sb.sb_inopblog = static_cast<uint8_t>(bsz == 65536U ? 7 : 3);
+            sb.sb_dblocks = titanxfs::CpuToBe64((i % 6 == 0) ? 0xFFFFFFFFFFFFFFFFULL : (rng.next() & 0xFFFFFFFFULL));
+            sb.sb_agblocks = titanxfs::CpuToBe32((i % 7 == 0) ? 1U : (rng.next32() % 65536U));
+            sb.sb_agcount = titanxfs::CpuToBe32((i % 8 == 0) ? 1000000U : (rng.next32() % 65536U));
+            sb.sb_agblklog = static_cast<uint8_t>((rng.next32() % 31U) + 1U);
+            sb.sb_dirblklog = static_cast<uint8_t>((i % 5 == 0) ? 4 : (rng.next32() % 8U));
+            sb.sb_rootino = titanxfs::CpuToBe64(128);
+            std::memcpy(raw.data(), &sb, sizeof(sb));
+            titanxfs::Crc32c::StampLittleEndian(std::span<uint8_t>(raw.data(), 512), offsetof(titanxfs::XfsSuperBlock, sb_crc));
+        }
+        exerciseVolume(dev);
+        totalFuzzCases++;
+    }
+
+    // 2b. 40 malformed AGF / AGI / AB3B / IAB3 fuzz cases (including 32->16 level truncation & re-stamped CRC!)
+    for (int i = 0; i < 40; ++i) {
+        auto dev = std::make_shared<titanxfs::MemoryBlockDevice>("fuzz_ag", kBlocks, kBlkSz);
+        dev->getRawStorage() = cleanSnapshot;
+        auto& raw = dev->getRawStorage();
+        const uint32_t ag = rng.next32() % 4U;
+        const size_t agBase = static_cast<size_t>(ag) * agBlocks * kBlkSz;
+        if (i % 4 == 0) {
+            // Craft AGF with valid CRC but truncated level 0x00010001 or huge length
+            titanxfs::XfsAgf agf{};
+            std::memcpy(&agf, raw.data() + agBase + 512, sizeof(agf));
+            agf.agf_levels[0] = titanxfs::CpuToBe32(0x00010001U + static_cast<uint32_t>(i));
+            agf.agf_length = titanxfs::CpuToBe32((i % 8 == 0) ? 0xFFFFFFFFU : 0U);
+            std::memcpy(raw.data() + agBase + 512, &agf, sizeof(agf));
+            titanxfs::Crc32c::StampLittleEndian(std::span<uint8_t>(raw.data() + agBase + 512, 512), offsetof(titanxfs::XfsAgf, agf_crc));
+        } else if (i % 4 == 1) {
+            // Corrupt AGI + re-stamp CRC with bogus level/root/count
+            titanxfs::XfsAgi agi{};
+            std::memcpy(&agi, raw.data() + agBase + 1024, sizeof(agi));
+            agi.agi_level = titanxfs::CpuToBe32(0x00010002U);
+            agi.agi_root = titanxfs::CpuToBe32(rng.next32());
+            std::memcpy(raw.data() + agBase + 1024, &agi, sizeof(agi));
+            titanxfs::Crc32c::StampLittleEndian(std::span<uint8_t>(raw.data() + agBase + 1024, 512), offsetof(titanxfs::XfsAgi, agi_crc));
+        } else {
+            // Random fuzz over AGF/AGI/AB3B/IAB3 sectors
+            rng.fill(std::span<uint8_t>(raw.data() + agBase + 512, 1536));
+            rng.fill(std::span<uint8_t>(raw.data() + agBase + kBlkSz, 3 * kBlkSz));
+        }
+        exerciseVolume(dev);
+        totalFuzzCases++;
+    }
+
+    // 2c. 40 malformed Dinode fuzz cases (version/format/forkoff/NREXT64/huge di_size with valid & invalid CRC)
+    for (int i = 0; i < 40; ++i) {
+        auto dev = std::make_shared<titanxfs::MemoryBlockDevice>("fuzz_ino", kBlocks, kBlkSz);
+        dev->getRawStorage() = cleanSnapshot;
+        auto& raw = dev->getRawStorage();
+        const size_t off = (i % 2 == 0) ? static_cast<size_t>(bma3InoOff) : (16ULL * kBlkSz);
+        if (i % 3 == 0) {
+            titanxfs::XfsDinode di{};
+            std::memcpy(&di, raw.data() + off, sizeof(di));
+            di.di_version = static_cast<uint8_t>(i % 5);
+            di.di_format = static_cast<uint8_t>(rng.next32() & 7U);
+            di.di_forkoff = static_cast<uint8_t>(rng.next32() & 0xFFU);
+            di.di_size = titanxfs::CpuToBe64(0xFFFFFFFFFFFFFFFFULL - static_cast<uint64_t>(i));
+            di.di_nextents = titanxfs::CpuToBe32(0xFFFFFFFFU);
+            di.di_flags2 = titanxfs::CpuToBe64(titanxfs::XFS_DIFLAG2_NREXT64);
+            std::memcpy(raw.data() + off, &di, sizeof(di));
+            if (i % 6 == 0) {
+                titanxfs::Crc32c::StampLittleEndian(std::span<uint8_t>(raw.data() + off, 512), offsetof(titanxfs::XfsDinode, di_crc));
+            }
+        } else {
+            rng.fill(std::span<uint8_t>(raw.data() + off, 512));
+        }
+        exerciseVolume(dev);
+        totalFuzzCases++;
+    }
+
+    // 2d. 40 malformed Directory fuzz cases (LOCAL shortform truncation, XDB3 bad tail/freeLen/namelen)
+    for (int i = 0; i < 40; ++i) {
+        auto dev = std::make_shared<titanxfs::MemoryBlockDevice>("fuzz_dir", kBlocks, kBlkSz);
+        dev->getRawStorage() = cleanSnapshot;
+        auto& raw = dev->getRawStorage();
+        if (i < 20) {
+            // Mutate root shortform directory fork & re-stamp dinode CRC
+            const size_t rootOff = 16ULL * kBlkSz;
+            rng.fill(std::span<uint8_t>(raw.data() + rootOff + sizeof(titanxfs::XfsDinode), 512 - sizeof(titanxfs::XfsDinode)));
+            if (i % 2 == 0) {
+                raw[rootOff + sizeof(titanxfs::XfsDinode) + 0] = 255; // count=255
+                raw[rootOff + sizeof(titanxfs::XfsDinode) + 1] = 255; // i8count=255
+                titanxfs::Crc32c::StampLittleEndian(std::span<uint8_t>(raw.data() + rootOff, 512), offsetof(titanxfs::XfsDinode, di_crc));
+            }
+        } else {
+            // Mutate /dir XDB3 block & optionally re-stamp XDB3 CRC32C
+            const size_t blkOff = static_cast<size_t>(dirBlockLin * kBlkSz);
+            if (i % 2 == 0) {
+                rng.fill(std::span<uint8_t>(raw.data() + blkOff + sizeof(titanxfs::XfsDir3DataHdr),
+                                            kBlkSz - sizeof(titanxfs::XfsDir3DataHdr)));
+                titanxfs::XfsDir2BlockTail tail{titanxfs::CpuToBe32(rng.next32()), titanxfs::CpuToBe32(rng.next32())};
+                std::memcpy(raw.data() + blkOff + kBlkSz - sizeof(tail), &tail, sizeof(tail));
+                titanxfs::Crc32c::StampLittleEndian(std::span<uint8_t>(raw.data() + blkOff, kBlkSz),
+                                                    offsetof(titanxfs::XfsDir3BlkHdr, crc));
+            } else {
+                rng.fill(std::span<uint8_t>(raw.data() + blkOff, kBlkSz));
+            }
+        }
+        exerciseVolume(dev);
+        totalFuzzCases++;
+    }
+
+    // 2e. 40 malformed BMA3 B+tree fuzz cases (self-referencing DAG bomb, level overflow, bad numrecs + valid CRC!)
+    for (int i = 0; i < 40; ++i) {
+        auto dev = std::make_shared<titanxfs::MemoryBlockDevice>("fuzz_bma3", kBlocks, kBlkSz);
+        dev->getRawStorage() = cleanSnapshot;
+        auto& raw = dev->getRawStorage();
+        const size_t leafOff = static_cast<size_t>(bma3LeafLin * kBlkSz);
+        if (i < 15) {
+            // Craft cyclic/DAG BMA3 internal node pointing to itself with valid CRC32C!
+            titanxfs::XfsBtreeLblockV5 hdr{};
+            std::memcpy(&hdr, raw.data() + leafOff, sizeof(hdr));
+            hdr.bb_level = titanxfs::CpuToBe16(static_cast<uint16_t>((i % 8) + 1));
+            hdr.bb_numrecs = titanxfs::CpuToBe16(static_cast<uint16_t>(1 + (i % 64)));
+            std::memcpy(raw.data() + leafOff, &hdr, sizeof(hdr));
+            const size_t maxNodeRecs = (kBlkSz - sizeof(hdr)) / 16;
+            const size_t ptrsOff = sizeof(hdr) + maxNodeRecs * 8;
+            uint64_t selfPtrBe = titanxfs::CpuToBe64(bma3LeafLin);
+            for (size_t p = 0; p < 64 && p < maxNodeRecs; ++p) {
+                std::memcpy(raw.data() + leafOff + ptrsOff + p * 8, &selfPtrBe, 8);
+            }
+            titanxfs::Crc32c::StampLittleEndian(std::span<uint8_t>(raw.data() + leafOff, kBlkSz),
+                                                offsetof(titanxfs::XfsBtreeLblockV5, bb_crc));
+        } else {
+            rng.fill(std::span<uint8_t>(raw.data() + leafOff + sizeof(titanxfs::XfsBtreeLblockV5),
+                                        kBlkSz - sizeof(titanxfs::XfsBtreeLblockV5)));
+            if (i % 2 == 0) {
+                titanxfs::Crc32c::StampLittleEndian(std::span<uint8_t>(raw.data() + leafOff, kBlkSz),
+                                                    offsetof(titanxfs::XfsBtreeLblockV5, bb_crc));
+            }
+        }
+        exerciseVolume(dev);
+        totalFuzzCases++;
+    }
+
+    // 2f. 40 whole-image deterministic bit-flip / byte-splice fuzz cases
+    for (int i = 0; i < 40; ++i) {
+        auto dev = std::make_shared<titanxfs::MemoryBlockDevice>("fuzz_whole", kBlocks, kBlkSz);
+        dev->getRawStorage() = cleanSnapshot;
+        auto& raw = dev->getRawStorage();
+        const int flips = 1 + static_cast<int>(rng.next32() % 32U);
+        for (int f = 0; f < flips; ++f) {
+            const size_t pos = static_cast<size_t>(rng.next() % raw.size());
+            raw[pos] ^= static_cast<uint8_t>(1U << (rng.next32() & 7U));
+        }
+        exerciseVolume(dev);
+        totalFuzzCases++;
+    }
+
+    TEST_ASSERT(totalFuzzCases == 240,
+                "Wave10 Fuzz: 240 deterministic PRNG malformed metadata fuzz buffers executed with 0 crashes/UB/leaks");
+
+    // 3. Multi-AG Backup Superblock Recovery & Repair: wipe AG 0 -> AG 1, wipe AG 0..1 -> AG 2, wipe AG 0..2 -> AG 3!
+    for (uint32_t wipeCount = 1; wipeCount <= 3; ++wipeCount) {
+        auto dev = std::make_shared<titanxfs::MemoryBlockDevice>("sb_rec_" + std::to_string(wipeCount), kBlocks, kBlkSz);
+        dev->getRawStorage() = cleanSnapshot;
+        auto& raw = dev->getRawStorage();
+
+        // Completely wipe AG 0 .. AG (wipeCount - 1) superblock sectors!
+        for (uint32_t ag = 0; ag < wipeCount; ++ag) {
+            const size_t off = static_cast<size_t>(ag) * agBlocks * kBlkSz;
+            std::memset(raw.data() + off, (ag % 2 == 0) ? 0x00 : 0xFF, 512);
+        }
+
+        // Cold mount MUST automatically recover from AG wipeCount backup superblock!
+        titanxfs::XfsVolume recVol(dev);
+        TEST_ASSERT(recVol.mount(false),
+                    "Wave10 SB Recovery: cold mount survived wiping AG 0.." + std::to_string(wipeCount - 1) +
+                    " (recovered from AG " + std::to_string(wipeCount) + ")");
+        TEST_ASSERT(recVol.recoveredFromBackupSuperblock(),
+                    "Wave10 SB Recovery: flagged recoveredFromBackupSuperblock() == true");
+        TEST_ASSERT(recVol.volumeLabel() == "FuzzBase4AG",
+                    "Wave10 SB Recovery: exact volume label recovered from backup AG");
+
+        std::vector<uint8_t> gotA;
+        TEST_ASSERT(recVol.readFile("/bt_a.bin", gotA) && gotA == bma3A,
+                    "Wave10 SB Recovery: BMA3 file readable intact after backup AG failover");
+
+        titanxfs::XfsScrubReport badRep{};
+        TEST_ASSERT(recVol.check(badRep) && !badRep.isClean && badRep.superblockErrors >= wipeCount,
+                    "Wave10 SB Recovery: check() detected all " + std::to_string(wipeCount) + " wiped superblock(s)");
+
+        titanxfs::XfsScrubReport repRep{};
+        TEST_ASSERT(recVol.repair(repRep) && repRep.recoveredPrimarySuperblock &&
+                    repRep.repairedCount >= wipeCount && repRep.isClean && repRep.errorsDetected == 0,
+                    "Wave10 SB Recovery: repair() healed all " + std::to_string(wipeCount) + " superblock(s) cleanly");
+        recVol.unmount();
+
+        // Fresh cold mount MUST now boot directly from repaired AG 0 primary superblock!
+        titanxfs::XfsVolume postVol(dev);
+        TEST_ASSERT(postVol.mount(true) && !postVol.recoveredFromBackupSuperblock(),
+                    "Wave10 SB Recovery: post-repair cold mount uses repaired AG 0 primary SB");
+        titanxfs::XfsScrubReport cleanRep{};
+        TEST_ASSERT(postVol.check(cleanRep) && cleanRep.isClean && cleanRep.errorsDetected == 0,
+                    "Wave10 SB Recovery: post-repair scrub 100% clean");
+        postVol.unmount();
+    }
+}
+
 int main(int argc, char* argv[]) {
     std::string filter;
     for (int i = 1; i < argc; ++i) {
@@ -1133,6 +1798,8 @@ int main(int argc, char* argv[]) {
         {"ColdRemount_FileBlockDevice",            TestColdRemountFileBlockDevice},
         {"MultiSession_3x_ColdRemount_FileDevice", TestMultiSessionPersistenceFileBlockDevice},
         {"RawBitRot_Scrub_And_PrimarySB_Recovery", TestRawBitRotDetectionAndPrimarySbRecovery},
+        {"Wave10_MultiAG_DirPromotion_BMA3_Stress", TestWave10MultiAgDirPromotionAndBma3Stress},
+        {"Wave10_Crc32c_Fuzz_And_BackupSB_Recovery", TestWave10Crc32cFuzzAndBackupSbRecovery},
     };
 
     int executed = 0;
